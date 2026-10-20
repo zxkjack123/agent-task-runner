@@ -1,0 +1,137 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "ai-ppt": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8085/mcp",
+        "disabled": true
+      },
+      "arxiv": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8062/mcp",
+        "disabled": true
+      },
+      "citation-lint": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8081/mcp",
+        "disabled": true
+      },
+      "crawl4ai": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8011/mcp",
+        "disabled": true
+      },
+      "crossref": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8060/mcp",
+        "disabled": true
+      },
+      "fispact-lint": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8069/mcp",
+        "disabled": true
+      },
+      "formatforge": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8003/mcp",
+        "disabled": true
+      },
+      "freecad": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8079/mcp",
+        "disabled": true
+      },
+      "fusion-kg": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8040/mcp",
+        "disabled": true
+      },
+      "fusion-params": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8074/mcp",
+        "disabled": true
+      },
+      "innovation-review-workflow": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8076/mcp",
+        "disabled": true
+      },
+      "jupyter": {
+        "type": "remote",
+        "url": "http://127.0.0.1:12411/mcp",
+        "disabled": true
+      },
+      "ldr": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8016/mcp",
+        "disabled": true
+      },
+      "mcnp-lint": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8068/mcp",
+        "disabled": true
+      },
+      "mcpzotero": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8077/mcp",
+        "disabled": true
+      },
+      "nuclear-data-mcp": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8082/mcp",
+        "disabled": true
+      },
+      "openalex": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8061/mcp",
+        "disabled": true
+      },
+      "openmc-validator": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8078/mcp",
+        "disabled": true
+      },
+      "paper-review-workflow": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8075/mcp",
+        "disabled": true
+      },
+      "pdf2md": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8012/mcp",
+        "disabled": true
+      },
+      "plausibility-check": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8080/mcp",
+        "disabled": true
+      },
+      "playwright": {
+        "type": "remote",
+        "url": "http://localhost:12413/mcp",
+        "disabled": true
+      },
+      "scnetresource-router": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8766/mcp",
+        "disabled": true
+      },
+      "semantic-scholar": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8767/mcp",
+        "disabled": true
+      },
+      "thunderbird-mcp": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8015/mcp/",
+        "disabled": true
+      },
+      "zotpilot": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8084/mcp",
+        "disabled": true
+      }
+    }
+  }
+}
