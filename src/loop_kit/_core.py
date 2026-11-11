@@ -1005,17 +1005,11 @@ def _artifact_run_id(path: Path) -> str | None:
     return _normalize_run_id(payload.get("run_id"))
 
 
-def _detect_stale_run_artifacts(state: dict, *, paths: LoopPaths | None = None) -> list[str]:
-    """Return descriptions of stale run artifacts left in the loop dir.
-
-    A run artifact (summary/work_report/review_report) is stale when it carries
-    a ``run_id`` that does not match the current run (``state['run_id']``). A
-    fresh run — no run_id in state yet — treats any run_id-bearing artifact as
-    stale, since the loop dir should be clean before a new run starts.
-    """
+def _stale_run_artifact_paths(state: dict, *, paths: LoopPaths | None = None) -> list[tuple[str, Path, str]]:
+    """Return ``(name, path, run_id)`` for each stale run artifact in the loop dir."""
     resolved = _resolve_paths(paths)
     state_run_id = _normalize_run_id(state.get("run_id"))
-    stale: list[str] = []
+    stale: list[tuple[str, Path, str]] = []
     for name, path in (
         ("summary.json", resolved.summary),
         ("work_report.json", resolved.work_report),
@@ -1028,8 +1022,45 @@ def _detect_stale_run_artifacts(state: dict, *, paths: LoopPaths | None = None) 
             continue
         if state_run_id is not None and artifact_run_id == state_run_id:
             continue
-        stale.append(f"{name} (run_id={artifact_run_id!r})")
+        stale.append((name, path, artifact_run_id))
     return stale
+
+
+def _detect_stale_run_artifacts(state: dict, *, paths: LoopPaths | None = None) -> list[str]:
+    """Return descriptions of stale run artifacts left in the loop dir.
+
+    A run artifact (summary/work_report/review_report) is stale when it carries
+    a ``run_id`` that does not match the current run (``state['run_id']``). A
+    fresh run — no run_id in state yet — treats any run_id-bearing artifact as
+    stale, since the loop dir should be clean before a new run starts.
+    """
+    return [f"{name} (run_id={run_id!r})" for name, _path, run_id in _stale_run_artifact_paths(state, paths=paths)]
+
+
+def _archive_stale_run_artifacts(state: dict, *, paths: LoopPaths | None = None) -> list[Path]:
+    """Move stale run artifacts to the task archive without replacing older files."""
+    resolved = _resolve_paths(paths)
+    moved: list[Path] = []
+    for name, path, _run_id in _stale_run_artifact_paths(state, paths=resolved):
+        task_id = state.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            payload = _load_json_with_limit(path, label=name)
+            task_id = payload.get("task_id") if isinstance(payload, dict) else None
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValidationError(f"Unable to archive {name}: missing task_id")
+        archive_dir = _task_archive_dir(task_id, paths=resolved)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        dest = archive_dir / name
+        if dest.exists():
+            timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            dest = archive_dir / f"{name}.{timestamp}"
+            counter = 1
+            while dest.exists():
+                dest = archive_dir / f"{name}.{timestamp}.{counter}"
+                counter += 1
+        shutil.move(str(path), str(dest))
+        moved.append(dest)
+    return moved
 
 
 def _fail_on_stale_run_artifacts(state: dict, *, paths: LoopPaths | None = None) -> None:
@@ -12666,7 +12697,15 @@ def _run_single_round(
     _adapt_artifact_timeout_to_output_format(config, task_card)
 
     state = _load_state(paths=resolved_paths)
-    _fail_on_stale_run_artifacts(state, paths=resolved_paths)
+    if _normalize_run_id(state.get("run_id")) is None:
+        archived = _archive_stale_run_artifacts(state, paths=resolved_paths)
+        if archived:
+            _log(
+                f"[run] archived {len(archived)} stale run artifact(s) from previous run: "
+                + ", ".join(path.name for path in archived)
+            )
+    else:
+        _fail_on_stale_run_artifacts(state, paths=resolved_paths)
     run_id = _ensure_state_run_id(state)
     if round_num == 1:
         if not isinstance(state.get("task_id"), str) or not cast(str, state.get("task_id")).strip():

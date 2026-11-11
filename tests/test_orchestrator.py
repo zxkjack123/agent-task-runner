@@ -7145,6 +7145,7 @@ class TestStaleRunArtifactDetection:
             encoding="utf-8",
         )
         self._write_summary(loop_dir, "run-old")
+        monkeypatch.setattr(orchestrator, "_load_state", lambda **kwargs: {"task_id": "T-1", "run_id": "run-current"})
         config = _run_config(str(card))
 
         with pytest.raises(orchestrator.ValidationError, match="run --reset"):
@@ -7154,6 +7155,64 @@ class TestStaleRunArtifactDetection:
                 single_round=True,
                 paths=orchestrator._resolve_paths(),
             )
+
+    def test_run_single_round_archives_new_run_stale_summary(self, tmp_path: Path, monkeypatch) -> None:
+        _configure_loop_paths(monkeypatch, tmp_path)
+        loop_dir = tmp_path / ".loop"
+        card = loop_dir / "task_card.json"
+        card.write_text(
+            json.dumps({"task_id": "T-1", "goal": "g", "in_scope": ["src/foo.py"]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self._write_summary(loop_dir, "run-old")
+        monkeypatch.setattr(orchestrator, "_load_state", lambda **kwargs: {"task_id": "T-1"})
+
+        class PastStaleCheck(Exception):
+            pass
+
+        monkeypatch.setattr(orchestrator, "_ensure_state_run_id", lambda state: (_ for _ in ()).throw(PastStaleCheck()))
+        with pytest.raises(PastStaleCheck):
+            orchestrator._run_single_round(
+                config=_run_config(str(card)), round_num=1, single_round=True, paths=orchestrator._resolve_paths()
+            )
+
+        archived = orchestrator._task_archive_dir("T-1") / "summary.json"
+        assert archived.exists()
+        assert not (loop_dir / "summary.json").exists()
+
+    def test_run_single_round_rejects_nonterminal_stale_summary(self, tmp_path: Path, monkeypatch) -> None:
+        _configure_loop_paths(monkeypatch, tmp_path)
+        loop_dir = tmp_path / ".loop"
+        card = loop_dir / "task_card.json"
+        card.write_text(
+            json.dumps({"task_id": "T-1", "goal": "g", "in_scope": ["src/foo.py"]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self._write_summary(loop_dir, "run-old")
+        monkeypatch.setattr(orchestrator, "_load_state", lambda **kwargs: {"task_id": "T-1", "run_id": "run-current"})
+
+        with pytest.raises(orchestrator.ValidationError, match="stale run artifacts detected"):
+            orchestrator._run_single_round(
+                config=_run_config(str(card)), round_num=1, single_round=True, paths=orchestrator._resolve_paths()
+            )
+        assert (loop_dir / "summary.json").exists()
+
+    def test_archive_stale_summary_does_not_overwrite(self, tmp_path: Path, monkeypatch) -> None:
+        _configure_loop_paths(monkeypatch, tmp_path)
+        loop_dir = tmp_path / ".loop"
+        self._write_summary(loop_dir, "run-old")
+        archive_dir = orchestrator._task_archive_dir("T-1")
+        archive_dir.mkdir(parents=True)
+        original = archive_dir / "summary.json"
+        original.write_text("previous archive", encoding="utf-8")
+
+        moved = orchestrator._archive_stale_run_artifacts({"task_id": "T-1", "run_id": "run-new"})
+
+        assert original.read_text(encoding="utf-8") == "previous archive"
+        assert len(moved) == 1
+        assert moved[0].name.startswith("summary.json.")
+        assert moved[0].read_text(encoding="utf-8") != "previous archive"
+        assert not (loop_dir / "summary.json").exists()
 
 
 def test_dependency_snapshot_ready_when_dependencies_done(tmp_path: Path, monkeypatch) -> None:
