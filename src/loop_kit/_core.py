@@ -457,6 +457,20 @@ DISPATCH_BACKEND_NATIVE = "native"
 DEFAULT_WORKER_BACKEND = BACKEND_CODEX
 DEFAULT_REVIEWER_BACKEND = BACKEND_CODEX
 DEFAULT_DISPATCH_BACKEND = DISPATCH_BACKEND_NATIVE
+# ── dsh build pin (PM #5503) ─────────────────────────────────────────
+# dsh product builds differ in profile boot, event-stream shape and session
+# storage layout, so the dsh channel declares the build it is written against
+# instead of discovering it silently at runtime. Default = the release build
+# currently installed as the `dsh` CLI on the reference host
+# (`dsh --version` -> 0.2.2-rc.1, probed 2026-11-13); local
+# `0.2.2-rc.2-local.*` source builds are NOT covered by that probe and are
+# recorded as unverified in docs/dsh-compat.md. The value is either a version
+# string exactly as `dsh --version` prints it, or an install-tree path that
+# must contain the actual dsh executable.
+DEFAULT_DSH_TARGET_BUILD = "0.2.2-rc.1"
+# Profile the dsh CLI fallback boots (`_build_dsh_command`: `--profile headless`).
+DEFAULT_DSH_CLI_PROFILE = "headless"
+_DSH_VERSION_PROBE_TIMEOUT_SEC = 15.0
 _TERMINAL_SUCCESS_OUTCOMES = frozenset({"approved", "no_change_success"})
 
 
@@ -502,6 +516,10 @@ EXIT_PLAN_PATCH_VIOLATION = 6
 # while we were blocked in a long wait — child exits on its own instead of
 # lingering as an orphan (18.6h orphan incident of 2026-09-04).
 EXIT_PARENT_DEAD = 7
+# PM #5503: dsh build pin failures are never silent — drift and an unprobeable
+# build both exit non-zero, with distinct codes so callers can tell them apart.
+EXIT_DSH_BUILD_MISMATCH = 8
+EXIT_DSH_BUILD_UNKNOWN = 9
 EXIT_INTERRUPTED = 130
 PARENT_DEATH_POLL_SEC = 5.0
 PATTERN_STALE_DAYS = 30
@@ -598,6 +616,8 @@ _KNOWN_CONFIG_KEYS: frozenset[str] = frozenset(
         "cwd",
         "outcome_file",
         "verbose",
+        # PM #5503: target dsh build pin (version string or install-tree path).
+        "dsh_target_build",
     }
 )
 _VALID_REVIEW_DECISIONS: frozenset[str] = frozenset({"approve", "changes_required", "skipped_no_change"})
@@ -686,6 +706,12 @@ class RunConfig:
     context_token_budget: int = 0
     context_token_warn_pct: int = 80
     task_mode: str | None = None
+    # ── PM #5503: explicit dsh build pin ──
+    # Version string exactly as `dsh --version` prints it, or an install-tree
+    # path that must contain the actual dsh executable. Non-empty by
+    # construction: the default names the release build the dsh channel
+    # targets. Checked by `python -m loop_kit check-dsh` (see docs/dsh-compat.md).
+    dsh_target_build: str = DEFAULT_DSH_TARGET_BUILD
 
 
 def _adapt_artifact_timeout_to_output_format(config: RunConfig, task_card: TaskCard) -> None:
@@ -3257,6 +3283,226 @@ register_backend(BACKEND_CODEX, _build_codex_command, _resolve_codex_exe, _codex
 register_backend(BACKEND_CLAUDE, _build_claude_command, _resolve_claude_exe, _claude_parse_event)
 register_backend(BACKEND_OPENCODE, _build_opencode_command, _resolve_opencode_exe, _opencode_parse_event)
 register_backend(BACKEND_DSH, _build_dsh_command, _resolve_dsh_exe, _dsh_parse_event, run_fn=_run_dsh_sdk_dispatch)
+
+
+# ── dsh build consistency check (PM #5503) ────────────────────────────
+# The pin above is only useful if it is checked against the build that is
+# actually installed. `check-dsh` prints the actual build, the configured
+# target and the profile, then fails loud on drift: a mismatch exits
+# EXIT_DSH_BUILD_MISMATCH, an unprobeable build exits EXIT_DSH_BUILD_UNKNOWN.
+# Neither case is allowed to print-and-pass silently.
+
+
+@dataclass(frozen=True, slots=True)
+class DshBuildInfo:
+    """Facts probed about the dsh build actually installed on this host."""
+
+    exe: str | None
+    version: str | None
+    source: str
+    detail: str
+
+
+def _dsh_sdk_version() -> str | None:
+    """Installed DeepSeek Harness Python SDK version (diagnostic only).
+
+    The in-process dispatch path (`_run_dsh_sdk_dispatch`) goes through this
+    package, which is versioned independently of the dsh CLI product. It is
+    printed for correlation but is not compared against `dsh_target_build`.
+    """
+    try:
+        return importlib.metadata.version("deepseek-harness-sdk")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _read_dsh_version_from_install_tree(exe_path: str) -> tuple[str | None, str]:
+    """Read the dsh version from the `@deepseek-ai/dsh` package.json above exe."""
+    try:
+        resolved = Path(exe_path).resolve()
+    except OSError as exc:
+        return None, f"cannot resolve {exe_path}: {exc}"
+    for candidate_dir in list(resolved.parents)[:5]:
+        manifest = candidate_dir / "package.json"
+        if not manifest.is_file():
+            continue
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or data.get("name") != "@deepseek-ai/dsh":
+            continue
+        version = data.get("version")
+        if isinstance(version, str) and version.strip():
+            return version.strip(), f"install tree manifest {manifest}"
+    return None, f"no @deepseek-ai/dsh package.json found above {resolved}"
+
+
+def _probe_dsh_build(exe: str | None = None) -> DshBuildInfo:
+    """Probe the actual dsh build: `dsh --version` first, install tree as fallback.
+
+    The CLI probe is authoritative because it is what boots a profile; the
+    install-tree read is a fallback for a broken shim/wrapper (the local
+    `/home/gw/bin/dsh` shim can fail before reaching node), so a damaged shim
+    yields a build instead of a silent "unknown".
+    """
+    resolved_exe = exe or shutil.which(BACKEND_DSH)
+    if not resolved_exe:
+        return DshBuildInfo(None, None, "unavailable", "dsh CLI not found on PATH")
+    probe_error = ""
+    try:
+        proc = subprocess.run(
+            [resolved_exe, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=_DSH_VERSION_PROBE_TIMEOUT_SEC,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        probe_error = f"`{resolved_exe} --version` failed: {type(exc).__name__}: {exc}"
+    else:
+        lines = (proc.stdout or "").strip().splitlines()
+        first_line = lines[0].strip() if lines else ""
+        if proc.returncode == 0 and first_line:
+            return DshBuildInfo(resolved_exe, first_line, "cli", f"`{resolved_exe} --version`")
+        stderr_lines = (proc.stderr or "").strip().splitlines()
+        stderr_tail = stderr_lines[-1].strip()[:200] if stderr_lines else ""
+        probe_error = f"`{resolved_exe} --version` exited {proc.returncode}"
+        if stderr_tail:
+            probe_error = f"{probe_error}: {stderr_tail}"
+    tree_version, tree_detail = _read_dsh_version_from_install_tree(resolved_exe)
+    if tree_version is not None:
+        return DshBuildInfo(resolved_exe, tree_version, "install-tree", tree_detail)
+    return DshBuildInfo(resolved_exe, None, "unavailable", f"{probe_error}; {tree_detail}")
+
+
+def _normalize_dsh_version(value: str) -> str:
+    normalized = value.strip()
+    if normalized[:1] in ("v", "V"):
+        normalized = normalized[1:].strip()
+    return normalized
+
+
+def _dsh_target_is_path(target: str) -> bool:
+    return os.sep in target or target.startswith("~")
+
+
+def _dsh_build_matches(target: str, info: DshBuildInfo) -> tuple[bool, str]:
+    """Compare the target build with the probed build (exact; never fuzzy).
+
+    A version target must equal `dsh --version`'s first line (a leading `v` is
+    tolerated); an install-tree path must exist and contain the probed exe.
+    Substring/prefix matching is deliberately not supported: a silently accepted
+    near-match is exactly the failure mode this pin exists to prevent.
+    """
+    if info.version is None or info.exe is None:
+        return False, f"actual dsh build could not be determined ({info.detail})"
+    if _dsh_target_is_path(target):
+        wanted = Path(target).expanduser()
+        try:
+            wanted_resolved = wanted.resolve(strict=True)
+        except OSError as exc:
+            return False, f"target path is not usable ({type(exc).__name__}): {target}"
+        try:
+            actual = Path(info.exe).resolve()
+        except OSError as exc:
+            return False, f"cannot resolve actual dsh exe {info.exe}: {exc}"
+        if wanted_resolved.is_dir():
+            if wanted_resolved == actual or wanted_resolved in actual.parents:
+                return True, f"actual exe {actual} is under target dir {wanted_resolved}"
+            return False, f"actual exe {actual} is not under target dir {wanted_resolved}"
+        if wanted_resolved == actual:
+            return True, f"actual exe == target path {wanted_resolved}"
+        return False, f"actual exe {actual} != target path {wanted_resolved}"
+    if _normalize_dsh_version(target) == _normalize_dsh_version(info.version):
+        return True, f"actual version {info.version!r} matches target"
+    return False, f"target {target!r} != actual {info.version!r}"
+
+
+def _resolve_dsh_target_build(
+    file_cfg: dict[str, object] | None = None,
+    env_cfg: dict[str, object] | None = None,
+) -> tuple[str, str]:
+    """Resolve the target dsh build: ATR_DSH_EXPECTED_BUILD > env > file > default.
+
+    `ATR_DSH_EXPECTED_BUILD` is the acceptance/CI override: it wins over the
+    config layer so a verifier can force a mismatch without editing `.loop/`.
+    """
+    override = os.environ.get("ATR_DSH_EXPECTED_BUILD")
+    if override is not None and override.strip():
+        return override.strip(), "env ATR_DSH_EXPECTED_BUILD"
+    env_value = (env_cfg or {}).get("dsh_target_build")
+    if isinstance(env_value, str) and env_value.strip():
+        return env_value.strip(), "env LOOP_DSH_TARGET_BUILD"
+    file_value = (file_cfg or {}).get("dsh_target_build")
+    if file_value is None:
+        return DEFAULT_DSH_TARGET_BUILD, "default"
+    # Present but unusable must fail loud instead of silently falling back to
+    # the default (that fallback would hide a broken pin declaration).
+    return _coerce_str_config(file_value, field_name="dsh_target_build"), "file"
+
+
+def _resolve_dsh_profile() -> tuple[str, str]:
+    """Resolve the dsh profile: ATR_DSH_PROFILE > DSH_PROFILE > CLI default."""
+    for env_name in ("ATR_DSH_PROFILE", "DSH_PROFILE"):
+        raw = os.environ.get(env_name)
+        if raw is not None and raw.strip():
+            return raw.strip(), f"env {env_name}"
+    return DEFAULT_DSH_CLI_PROFILE, "default"
+
+
+def cmd_check_dsh(paths: LoopPaths | None = None) -> int:
+    """Print actual vs target dsh build + profile; return a non-zero code on drift."""
+    resolved_paths = _resolve_paths(paths)
+    file_cfg = _load_config(paths=resolved_paths)
+    env_cfg = _load_env_config()
+    target_build, target_source = _resolve_dsh_target_build(file_cfg=file_cfg, env_cfg=env_cfg)
+    info = _probe_dsh_build()
+    profile, profile_source = _resolve_dsh_profile()
+    matched, match_detail = _dsh_build_matches(target_build, info)
+    if matched:
+        status = "MATCH"
+    elif info.version is None:
+        status = "UNKNOWN"
+    else:
+        status = "MISMATCH"
+
+    print("dsh build check (PM #5503)")
+    print(f"  profile:       {profile} [{profile_source}]")
+    profile_dir = os.environ.get("DSH_PROFILE_DIR", "").strip()
+    if profile_dir:
+        print(f"  profile_dir:   {profile_dir}")
+    print(f"  target_build:  {target_build} [{target_source}]")
+    actual_label = info.version if info.version is not None else "<unavailable>"
+    exe_label = f" via {info.exe}" if info.exe else ""
+    print(f"  actual_build:  {actual_label} [{info.source}{exe_label}]")
+    sdk_version = _dsh_sdk_version()
+    sdk_label = sdk_version if sdk_version else "not installed"
+    print(f"  sdk:           deepseek-harness-sdk {sdk_label} (in-process dispatch path; tracked separately)")
+    print(f"  status:        {status}")
+    print(f"  detail:        {match_detail}")
+
+    if matched:
+        return EXIT_OK
+    if info.version is None:
+        print(
+            f"WARNING: cannot determine the actual dsh build — target={target_build!r}, "
+            f"profile={profile!r}, reason={info.detail}",
+            file=sys.stderr,
+        )
+        print(
+            "WARNING: an unprobed dsh build is not a match; see docs/dsh-compat.md before dispatching.",
+            file=sys.stderr,
+        )
+        return EXIT_DSH_BUILD_UNKNOWN
+    print(
+        f"WARNING: dsh build mismatch — target={target_build!r}, actual={info.version!r}, "
+        f"profile={profile!r}. Profile boot / event-stream shape / session storage may differ "
+        "from the target build (see docs/dsh-compat.md).",
+        file=sys.stderr,
+    )
+    return EXIT_DSH_BUILD_MISMATCH
 
 
 def _write_dispatch_log(
@@ -10323,6 +10569,10 @@ def _validate_run_config(config: RunConfig) -> None:
             _coerce_str_config(item, field_name="backend_preference item"),
             field_name="backend_preference item",
         )
+    # PM #5503: the dsh build pin must never be blank — a blank target would
+    # turn `check-dsh` into a no-op by making everything "match nothing" or,
+    # worse, be treated as unset and silently defaulted.
+    _coerce_str_config(config.dsh_target_build, field_name="dsh_target_build")
 
 
 def _load_env_config() -> dict:
@@ -10372,6 +10622,9 @@ def _load_env_config() -> dict:
         ("LOOP_SESSION_TIMEOUT", "session_timeout_sec"),
         ("LOOP_CONTEXT_TOKEN_BUDGET", "context_token_budget"),
         ("LOOP_CONTEXT_TOKEN_WARN_PCT", "context_token_warn_pct"),
+        # PM #5503: dsh build pin override (check-dsh also honours
+        # ATR_DSH_EXPECTED_BUILD, which wins over this one).
+        ("LOOP_DSH_TARGET_BUILD", "dsh_target_build"),
     ):
         raw = os.getenv(env_var)
         if raw is not None and raw.strip():
@@ -11823,6 +12076,8 @@ def cmd_config() -> None:
         ("verbose", False),
         ("aggressive_parallelism", False),
         ("require_heartbeat", False),
+        # PM #5503: declared target dsh build (checked by `check-dsh`).
+        ("dsh_target_build", DEFAULT_DSH_TARGET_BUILD),
     ):
         env_val = env_cfg.get(key)
         file_val = file_cfg.get(key)
@@ -15421,6 +15676,11 @@ def main() -> None:
     dep_sub.add_parser("blocked", help="List blocked dependencies for active task")
 
     sub.add_parser("config", parents=[shared], help="Show current effective configuration")
+    sub.add_parser(
+        "check-dsh",
+        parents=[shared],
+        help="Verify the actual dsh build + profile against the configured target (PM #5503)",
+    )
     sub.add_parser("session", parents=[shared], help="Show session state and resume policy")
 
     run_p = sub.add_parser("run", parents=[shared], help="Run the full PM-controlled review loop")
@@ -15561,6 +15821,8 @@ def main() -> None:
             )
         elif args.cmd == "config":
             cmd_config()
+        elif args.cmd == "check-dsh":
+            sys.exit(cmd_check_dsh(paths=resolved_paths))
         elif args.cmd == "session":
             cmd_session()
         elif args.cmd == "health":
@@ -15752,6 +16014,13 @@ def main() -> None:
                     _cfg_val(None, "context_token_warn_pct", 80),
                     field_name="context_token_warn_pct",
                     minimum=-(10**9),  # range clamp happens in _validate_run_config
+                ),
+                # PM #5503: dsh build pin follows the same CLI > env > file >
+                # default chain (no dedicated CLI flag — `check-dsh` is the
+                # interface; ATR_DSH_EXPECTED_BUILD overrides at check time).
+                dsh_target_build=_coerce_str_config(
+                    _cfg_val(None, "dsh_target_build", DEFAULT_DSH_TARGET_BUILD),
+                    field_name="dsh_target_build",
                 ),
             )
             _validate_run_config(config)
