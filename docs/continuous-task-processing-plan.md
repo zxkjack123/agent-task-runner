@@ -20,7 +20,7 @@
 | 队列历史成败 | done 54 条、failed 26 条、partial_success 22 条、cancelled 21 条，成功率约 53% | `sqlite3 data/pm.sqlite "select status,count(*) from auto_task_queue group by 1"` |
 | 最近 36 条 | done 4 条、partial 9 条、failed 19 条、cancelled 4 条，扣除 cancelled 后成功率约 16% | 同上，加 `where id>200` |
 | 失败主因 | `PRECONDITION-FAILED`（未指定 workspace 且项目无 git 工作位置）、`single_round_failed`、`orphan after 3 retries` | `auto_task_queue.error` 最近 12 行 |
-| 并发度 | `_MAX_CONCURRENT` 默认值 1 | `src/auto_task/bridge.py:117`，可用 `ATR_MAX_CONCURRENT` 覆盖 |
+| 并发度 | 代码默认 1（`src/auto_task/bridge.py:117`），但**生产实际是 4**：`auto-dispatcher.service` 里 `Environment="ATR_MAX_CONCURRENT=4"` | `systemctl --user cat auto-dispatcher.service`。2026-11-16 复核更正，初稿按代码默认写成 1 是错的 |
 | 默认执行引擎 | worker 与 reviewer 都是 codex，不是 dsh | `RunConfig().worker_backend` 返回 `codex` |
 | dsh 通道成熟度 | `check-dsh` 报 MATCH，但 pin 在 rc.1。真实 dispatch 证据只有 2026-09-05 一次。rc.2 行标 ❌ 未验证。仓内 `.venv` 未装 `deepseek-harness-sdk` | `docs/dsh-compat.md` §2，`.venv/bin/python -m loop_kit check-dsh` |
 
@@ -48,13 +48,13 @@
 
 三条阻塞并存。
 
-1. `dsh headless` 在 `~/opt/project_management` 目录下直接启动失败。该仓 `.env` 第 60 行设了 `DEEPSEEK_BASE_URL`，launcher 拒绝 boot，报 `only the launching environment may set ...`。而 ATR 派发正是把 cwd 设成任务工作目录（`_core.py:4337` 传入 `cwd=str(actual_cwd)`）。现状下 dsh 后端在任何 PM 项目里都必然崩溃。
+1. `dsh headless` 在 `~/opt/project_management` 目录下直接启动失败。该仓 `.env` 第 62 行（改动前第 60 行）设了 `DEEPSEEK_BASE_URL`，launcher 拒绝 boot，报 `only the launching environment may set ...`。而 ATR 派发正是把 cwd 设成任务工作目录（`_core.py:4337` 传入 `cwd=str(actual_cwd)`）。现状下 dsh 后端在任何 PM 项目里都必然崩溃。
 2. 14 个 profile（含 `headless`）的 `cordis.patch.yml` 里都搜不到 answerer 或 auto-approve 配置，命令 `grep -rin "answerer\|approveAll" ~/.dsh/profiles/*/cordis.patch.yml` 无命中。网页会话的审批依赖 UI 应答器，headless 没有 UI。**此条为推断**，依据是运行时口径"无应答器则 fail-closed"，需要在 L0 用探针实测确认。
 3. 本机 GUI 跑 rc.2-local，PATH 上的 `dsh` 是 rc.1，ATR pin 在 rc.1。三条版本线并存，而 `docs/dsh-compat.md` 只有一行 ✅。
 
-### G4 单线程，且失败率高
+### G4 失败率高（瓶颈不是并发）
 
-并发是 1，同一 workspace 还会互斥。1258 条在办任务按约 53% 的成功率串行推进，近期样本只有约 16%，永远追不上增长速度。
+生产并发是 4（systemd 单元设定），同一 workspace 仍互斥。1258 条在办任务按约 53% 的成功率推进，近期样本只有约 16%，仍是追不上增长速度的量级。真正的问题不是槽位不够，而是**队列里没有可派的卡**（见 G1），以及失败后不留痕（`PRECONDITION-FAILED` 直接失败，不生成补料任务）。
 
 ### G5 没有分解者
 
@@ -73,9 +73,11 @@
 | 动作 | 实际做法 | 验收证据 |
 |---|---|---|
 | 派发信号 | 计划写的是"`autonomous` 取代 `auto`"，**执行时改为别名**：`_AUTO_SIGNAL_TAGS = {"autonomous", "auto"}`。理由：`auto` 是 MCP 工具文档写明的契约（`mcp_server` 帮助文本 `添加 tags=["auto"] 可交给 agent-task-runner 自动执行`），且有 3 处调用点按它入队；直接取代会打断既有契约。渠道区分本来就由 `_AUTO_EXCLUSION_TAGS` 负责 | PM 仓 `tests/test_auto_task_eligibility.py`（新增 `autonomous` 允许 + `email,autonomous` 拒绝）、`test_atr_inv2_gate.py`（改用 `autonomous`），`109 passed` |
-| `.env` 阻塞 | 计划写的是"派发时用干净 env"，**实际做法是源头修**：PM 仓 `.env` 第 60 行的 `DEEPSEEK_BASE_URL` 注释掉（取值等于平台默认 `https://api.deepseek.com/v1`，行为无损），备份 `.env.bak-l0-20261115-233355`。同时 ATR 侧加**事前守卫** `_assert_dsh_env_layer`，遇到同类项目 `.env` 直接 `PermanentDispatchError` 并给出解法 | 修前 `dsh headless` 在 PM 仓报 `sets "DEEPSEEK_BASE_URL"`；修后同一命令越过 .env 层（仅剩本会话沙箱的 EROFS）。守卫单测 8 条 |
+| `.env` 阻塞 | 计划写的是"派发时用干净 env"，**实际做法是源头修**：PM 仓 `.env` 第 62 行（改动前第 60 行）的 `DEEPSEEK_BASE_URL` 注释掉（取值等于平台默认 `https://api.deepseek.com/v1`，行为无损），备份 `.env.bak-l0-20261115-233355`。同时 ATR 侧加**事前守卫** `_assert_dsh_env_layer`，遇到同类项目 `.env` 直接 `PermanentDispatchError` 并给出解法 | 修前 `dsh headless` 在 PM 仓报 `sets "DEEPSEEK_BASE_URL"`；修后同一命令越过 .env 层（仅剩本会话沙箱的 EROFS）。守卫单测 8 条 |
 | 真实 dispatch | **发现新的死代码**：`dsh` backend 把 SDK 路径注册为 `run_fn`，CLI 分支实际不可达；本机装的是 CLI、没装 SDK，所以每轮都以 `deepseek-harness-sdk not installed` 失败。加 `_dsh_sdk_available()` 门，SDK 不在时回退 CLI `--profile headless` | 首次真实 CLI dispatch：worker 1 轮改文件 → 外层 commit → reviewer `approve` → `APPROVED at round 1`，`exit_code: 0`。证据 `~/opt/agent-task-runner/.dsh/l0-dispatch-evidence/loop-final/`，已写入 `docs/dsh-compat.md` §2 第 5 行（**仅 CLI 回退路径**） |
 | 空转 timer | 已停：`systemctl --user disable --now agent-task-runner.timer` | `is-enabled` → `disabled`，`is-active` → `inactive`，`list-timers` 里已无该单元。回滚：`systemctl --user enable --now agent-task-runner.timer` |
+
+L0 验收时另发现并已修复的缺口（卡 5621）：`l0-verifier` 的对抗性变异显示，两个新助手函数有单测，但**调用点没被钉住**——删掉回退门或删掉派发点守卫，843 条测试全绿。`tests/test_dsh_dispatch_wiring.py` 补了 4 条派发级测试；复跑同一变异，M3 由"全绿"变为 3 条红、M4 由"全绿"变为 1 条红。
 
 L0 仍未做、需在 L1 之前补的一条：**PM 侧把 `autonomous` 真正打到你关心的任务上**。谓词已就位，但库里目前 0 条任务带该标签，队列仍为空。这是产品动作，不是代码动作。
 
@@ -103,7 +105,7 @@ L0 仍未做、需在 L1 之前补的一条：**PM 侧把 `autonomous` 真正打
 
 ### L3 扇出执行与常驻监督（3 到 5 天）
 
-先把 `ATR_MAX_CONCURRENT` 设为 2，跑一周看失败率再决定是否升到 3。同一 workspace 互斥保留。
+并发**维持现状 4**（不要再往上加，无人复核是瓶颈）。同一 workspace 互斥保留。优先做幂等键与失败分流，而不是加槽位。
 
 派发需要幂等键，即 PM #5511：按 `task_id` 单飞，不依赖随机 `task_uuid`。重复投递只告警，不双跑。
 
