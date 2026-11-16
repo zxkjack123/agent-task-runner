@@ -434,6 +434,8 @@ def test_run_auto_dispatch_dsh_complete_carries_cost(monkeypatch: pytest.MonkeyP
             _fake_inprocess_run_fn(usage={"input_tokens": 189, "output_tokens": 149, "total_tokens": 8146}),
         ),
     )
+    # L0: the SDK path is gated on the SDK actually being importable.
+    monkeypatch.setattr(orchestrator, "_dsh_sdk_available", lambda: True)
     monkeypatch.setattr(
         orchestrator,
         "_require_registered_parse_event",
@@ -481,6 +483,8 @@ def test_run_auto_dispatch_dsh_fail_cost_zero(monkeypatch: pytest.MonkeyPatch) -
             _fake_inprocess_run_fn(stdout="", returncode=1, timed_out=True, session_id=None),
         ),
     )
+    # L0: the SDK path is gated on the SDK actually being importable.
+    monkeypatch.setattr(orchestrator, "_dsh_sdk_available", lambda: True)
     monkeypatch.setattr(
         orchestrator,
         "_require_registered_parse_event",

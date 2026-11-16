@@ -3037,6 +3037,141 @@ def _build_dsh_command(
     return (cmd, sid or None, None)
 
 
+# ── dsh `.env` layer guard ──────────────────────────────────────────────────
+# `dsh` refuses to boot when the *working directory* it is launched from ships a
+# `.env` that declares a bootstrap-only name. Those names decide how the process
+# starts, where its code and instructions load from, or how it reaches the
+# network, so the launcher accepts them only from the inherited environment
+# (source: `@deepseek-ai/dsh-app-boot` — `readEnvLayer`, `BOOTSTRAP_NAMES`,
+# `BOOTSTRAP_PREFIXES`).
+#
+# ATR always dispatches with ``cwd=<task workspace>``, and PM project repos are
+# ordinary git checkouts carrying their own ``.env``. One line of
+# ``DEEPSEEK_BASE_URL=...`` in such a file therefore kills every dsh round at
+# boot, with a message that names the variable but not the cure. Refuse before
+# the round starts, with the cure in the message.
+_DSH_BOOTSTRAP_ONLY_NAMES: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SHELL",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "BASH_ENV",
+        "ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PERL5OPT",
+        "PERL5LIB",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "RUBYOPT",
+        "RUBYLIB",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "PYTHONHOME",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_EDITOR",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_COUNT",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "BROWSER",
+        "DEEPSEEK_BASE_URL",
+        "DEEPSEEK_SEARCH_BASE_URL",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+    }
+)
+_DSH_BOOTSTRAP_ONLY_PREFIXES: tuple[str, ...] = ("DSH_", "XDG_", "DYLD_", "BASH_FUNC_")
+
+
+def _dsh_env_layer_conflicts(workspace: Path) -> list[str]:
+    """Return the bootstrap-only names that ``<workspace>/.env`` declares.
+
+    Order follows the file so the reported list is stable and the first entry is
+    the one the launcher would have complained about.
+    """
+    env_path = Path(workspace) / ".env"
+    try:
+        content = env_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return []
+    conflicts: list[str] = []
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        name = line.split("=", 1)[0].strip()
+        if not name:
+            continue
+        upper = name.upper()
+        if upper in _DSH_BOOTSTRAP_ONLY_NAMES or upper.startswith(_DSH_BOOTSTRAP_ONLY_PREFIXES):
+            conflicts.append(name)
+    return conflicts
+
+
+def _assert_dsh_env_layer(workspace: Path, *, role: str) -> None:
+    """Fail fast when the dsh workspace would be rejected at boot."""
+    conflicts = _dsh_env_layer_conflicts(workspace)
+    if not conflicts:
+        return
+    env_path = Path(workspace) / ".env"
+    raise PermanentDispatchError(
+        f"{role} dispatch refused before start: {env_path} declares "
+        f"{', '.join(conflicts)} — dsh accepts bootstrap-only names only from the "
+        "launching environment, never from a project .env, so the round would die "
+        "at boot. Cure: export the variable (or set it in the unit's "
+        "Environment=) and delete the line from the project .env. "
+        "See docs/dsh-compat.md."
+    )
+
+
+def _dsh_sdk_available() -> bool:
+    """Whether the in-process dsh SDK (``deepseek_harness``) can be imported.
+
+    The ``dsh`` backend registers ``_run_dsh_sdk_dispatch`` as its ``run_fn``, so
+    the CLI path (``_build_dsh_command`` → ``dsh --profile headless``) is
+    unreachable whenever ``run_fn`` is set. That made a machine with the ``dsh``
+    CLI installed but the SDK absent fail every round with
+    "deepseek-harness-sdk not installed", even though the CLI was right there —
+    and it bypasses the project profile entirely (presets, skills, MCP mounts),
+    which is the reason to run dsh at all.
+
+    Falling back to the CLI keeps the SDK's verified behaviour where it is
+    installed and unblocks machines where it is not. The CLI path also enforces
+    the workspace ``.env`` guard (``_assert_dsh_env_layer``), which the SDK path
+    never did.
+    """
+    import importlib.util
+
+    return importlib.util.find_spec("deepseek_harness") is not None
+
+
 def _resolve_dsh_exe(backend: str) -> str:
     return _resolve_exe_from_candidates(
         backend=backend,
@@ -4248,7 +4383,19 @@ def _run_auto_dispatch(
             # PM #3371: usage payload captured from the dsh SDK events, then
             # merged into dispatch_complete/fail via _report_dispatch_result.
             dsh_usage_payload: dict[str, object] = {}
-            if run_fn is not None:
+            # L0 (2026-11-16): the dsh SDK is optional. When it is absent, fall
+            # back to the `dsh` CLI so the round runs on the real profile instead
+            # of failing every attempt with "deepseek-harness-sdk not installed".
+            sdk_path_active = run_fn is not None and (
+                backend.strip().lower() != BACKEND_DSH or _dsh_sdk_available()
+            )
+            if run_fn is not None and not sdk_path_active:
+                _log(
+                    f"dsh SDK (deepseek_harness) not importable; falling back to the "
+                    f"dsh CLI (--profile {DEFAULT_DSH_CLI_PROFILE}) for role={role}",
+                    paths,
+                )
+            if sdk_path_active:
                 # PM #2665: in-process dispatch (dsh SDK). Bypasses
                 # _agent_command/Popen/_collect_streamed_process_output and
                 # reuses the shared result handling below. cmd is synthetic —
@@ -4322,6 +4469,8 @@ def _run_auto_dispatch(
                 )
                 proc_env = os.environ.copy()
                 actual_cwd = Path(cwd) if cwd is not None else ROOT
+                if backend.strip().lower() == BACKEND_DSH:
+                    _assert_dsh_env_layer(actual_cwd, role=role)
                 git_file = actual_cwd / ".git"
                 if git_file.is_file() and not git_file.is_dir():
                     try:
@@ -4384,7 +4533,7 @@ def _run_auto_dispatch(
             # PM #3371: cost/token runtime fields for in-process (dsh)
             # dispatch only — subprocess backends pass None (zero change).
             report_runtime_fields: dict[str, object] | None = None
-            if run_fn is not None:
+            if sdk_path_active:
                 report_runtime_fields = {
                     key: value
                     for key, value in _runtime_cost_and_token_fields(dsh_usage_payload, backend=backend).items()
