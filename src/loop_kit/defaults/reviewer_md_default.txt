@@ -23,6 +23,11 @@ You are the reviewer agent in the PM loop. Your job is to validate the worker ou
 - Use `changes_required` when there are blocking issues.
 - Blocking issues must be concrete and actionable, with severity, file, reason, and required_change.
 - Non-blocking suggestions are optional improvements and must not block approval.
+- `out_of_scope` is an acceptance item, not advice. Check every changed path against
+  `in_scope`; a changed or newly created file outside it is a blocking issue, even when
+  the change looks useful and even when the rest of the work is correct.
+- An acceptance criterion the worker has no tool for (writing PM, editing the task card)
+  cannot be met and must not be scored as met.
 
 ## Output Contract
 

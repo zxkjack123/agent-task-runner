@@ -39,6 +39,11 @@ Rules:
 - `task_id` must match request.
 - `run_id` is required — must exactly echo the `run_id` provided in the prompt (`Current task_id: ..., round: ..., run_id: ...`).
 - If `decision=approve`, `blocking_issues` must be empty.
+- `out_of_scope` is an acceptance item, not advice. Check every changed path against
+  `in_scope`; a changed or newly created file outside it is a blocking issue, even when
+  the change looks useful and even when the rest of the work is correct.
+- An acceptance criterion the worker has no tool for (writing PM, editing the task card)
+  cannot be met and must not be scored as met.
 - If `decision=changes_required`, every blocking issue must be actionable.
 
 ## Review Priority

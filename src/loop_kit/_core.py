@@ -520,6 +520,9 @@ EXIT_PARENT_DEAD = 7
 # build both exit non-zero, with distinct codes so callers can tell them apart.
 EXIT_DSH_BUILD_MISMATCH = 8
 EXIT_DSH_BUILD_UNKNOWN = 9
+# T-5645: the card's in_scope is an acceptance item; a round that changed paths
+# outside it fails deterministically, before the reviewer is dispatched.
+EXIT_SCOPE_VIOLATION = 10
 EXIT_INTERRUPTED = 130
 PARENT_DEATH_POLL_SEC = 5.0
 PATTERN_STALE_DAYS = 30
@@ -7073,6 +7076,10 @@ def _render_task_card_section(task_card: TaskCard) -> str:
     contract = _render_plan_patch_contract(task_card)
     if contract:
         section += "\n" + contract
+    # T-5645: an AC the worker cannot execute must be visible, not silently scored.
+    unexec_warning = _unexecutable_acceptance_warning(_unexecutable_acceptance(task_card))
+    if unexec_warning:
+        section += "\n" + unexec_warning + "\n"
     return section
 
 
@@ -10000,6 +10007,167 @@ def _is_path_shaped(pattern: str) -> bool:
     if any(ch in pattern for ch in "*?["):
         return True
     return not any(ch.isspace() for ch in pattern)
+
+
+def _changed_paths_since(
+    base_sha: str,
+    head_sha: str,
+    *,
+    repo_root: Path | None = None,
+) -> list[str]:
+    """Paths a round touched, as ``git diff --name-only`` reports them (T-5645).
+
+    Renames are reported as both sides so a move cannot smuggle an out-of-scope
+    file past the gate. Any git failure is treated as "no evidence": the caller
+    then falls back to the reviewer rather than silently passing.
+    """
+    if not base_sha or not head_sha or base_sha == head_sha:
+        return []
+    root = repo_root if repo_root is not None else ROOT
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=ACMRDT",
+            f"{base_sha}..{head_sha}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _looks_path_shaped(value: str) -> bool:
+    """Whether an ``in_scope`` entry can be used as a path pattern.
+
+    Cards legitimately carry prose in ``in_scope`` ("除 NOTES.md 之外的任何文件").
+    Treating prose as a pattern would either match everything or nothing, so it is
+    skipped instead of guessed at.
+    """
+    text = value.strip().strip("`")
+    if not text or any(ch.isspace() for ch in text):
+        return False
+    return any(ch.isascii() for ch in text) and not any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def _scope_path_matches(path: str, patterns: list[str]) -> bool:
+    for raw in patterns:
+        if not _looks_path_shaped(raw):
+            continue
+        pattern = raw.strip().strip("`")
+        if pattern.endswith("/"):
+            if path == pattern.rstrip("/") or path.startswith(pattern):
+                return True
+            continue
+        if fnmatch.fnmatch(path, pattern):
+            return True
+        if fnmatch.fnmatch(path, pattern.rstrip("/") + "/**"):
+            return True
+        if fnmatch.fnmatch(path, pattern.rstrip("/") + "/*"):
+            return True
+    return False
+
+
+def _card_scope_violations(card: dict, changed_paths: list[str]) -> list[dict[str, str]]:
+    """Changed paths that fall outside the card's own ``in_scope`` (T-5645).
+
+    A card that declares no path-shaped ``in_scope`` makes no scope claim, so it
+    cannot violate one; the gate stays out of the way of pre-existing cards.
+    """
+    patterns = [str(x) for x in (card.get("in_scope") or [])]
+    if not any(_looks_path_shaped(p) for p in patterns):
+        return []
+    return [
+        {"path": path, "reason": "out_of_scope"}
+        for path in changed_paths
+        if not _scope_path_matches(path, patterns)
+    ]
+
+
+def _scope_violation_message(violations: list[dict[str, str]]) -> str:
+    listed = ", ".join(v.get("path", "?") for v in violations)
+    return (
+        f"scope violation: this round changed {len(violations)} path(s) outside the card's "
+        f"in_scope — {listed}. The card's in_scope is an acceptance item, not a hint; "
+        "revert the extra paths or widen in_scope on the card first."
+    )
+
+
+_PM_SIDE_AC_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"notes?\s*追加", "worker_cannot_write_pm"),
+    (r"追加.*(notes?|备注)", "worker_cannot_write_pm"),
+    (r"回写\s*(到\s*)?PM", "worker_cannot_write_pm"),
+    (r"更新\s*PM", "worker_cannot_write_pm"),
+    (r"登记(到)?\s*PM", "worker_cannot_write_pm"),
+    (r"PM\s*(状态|里|中)", "worker_cannot_write_pm"),
+    (r"状态\s*(改|置|回|更新)", "worker_cannot_write_pm"),
+)
+
+
+def _unexecutable_acceptance(card: dict) -> list[dict[str, object]]:
+    """Acceptance criteria that ask for actions the worker has no tool for (T-5645).
+
+    The worker holds file and shell tools; it cannot write PM. An AC that says
+    "在 notes 追加一行" or "把 PM 状态改回 done" can therefore never be met, yet it
+    used to count as a pass condition (T-5331 AC6).
+    """
+    flagged: list[dict[str, object]] = []
+    for index, raw in enumerate(card.get("acceptance_criteria") or []):
+        text = str(raw)
+        for pattern, reason in _PM_SIDE_AC_PATTERNS:
+            if re.search(pattern, text, flags=re.IGNORECASE):
+                flagged.append({"index": index, "text": text, "reason": reason})
+                break
+    return flagged
+
+
+def _unexecutable_acceptance_warning(flagged: list[dict[str, object]]) -> str:
+    if not flagged:
+        return ""
+    lines = [
+        "不可执行验收 (worker 无权执行; 不得据此判定通过, 请改写为文件级可验证条件):",
+    ]
+    for item in flagged:
+        lines.append(f"- AC#{int(item['index']) + 1}: {item['text']}")
+    return "\n".join(lines)
+
+
+def _enforce_card_scope(
+    *,
+    state: dict,
+    task_card: dict,
+    base_sha: str,
+    head_sha: str,
+    repo_root: Path | None = None,
+    task_path: str | None = None,
+    paths: LoopPaths | None = None,
+) -> None:
+    """Fail the round deterministically when the diff leaves the card's in_scope.
+
+    Kept as a separate entry point so the wiring is testable: deleting the call
+    site would leave ``_card_scope_violations`` green and the gate dead (the same
+    gap the T-5616 review found in the dsh fallback).
+    """
+    violations = _card_scope_violations(
+        task_card, _changed_paths_since(base_sha, head_sha, repo_root=repo_root)
+    )
+    if not violations:
+        return
+    _fail_with_state(
+        state,
+        outcome="scope_violation",
+        message=_scope_violation_message(violations),
+        exit_code=EXIT_SCOPE_VIOLATION,
+        task_path=task_path,
+        paths=paths,
+    )
 
 
 def _in_scope_pattern_violation(item: str) -> str | None:
@@ -14089,6 +14257,31 @@ def _run_single_round(
         if fallback_head is not None:
             _log(f"Serial worker: outer commit fallback committed changes -> {fallback_head[:8]}")
             head_sha = fallback_head
+    # T-5645: deterministic scope gate. The card's in_scope is an acceptance item,
+    # so a changed/new path outside it must fail the round instead of reaching a
+    # reviewer that may wave it through (T-5331: a stray notes/ file was committed
+    # and still approved).
+    #
+    # This runs on EVERY round that produced a commit — whether the worker
+    # committed by itself (head_sha != base_sha already) or the outer-commit
+    # fallback did. The first cut of this gate sat inside the no-change branch
+    # above, which meant a worker that commits its own out-of-scope file was never
+    # checked (caught in review, 2026-11-17). Lane mode is included on purpose: its
+    # diff is base..head too, and silently skipping it was the same defect class.
+    # Unconditional on purpose: `_changed_paths_since` already returns [] when
+    # base == head, so guarding this call would only create a place to hide a
+    # kill-switch. The T-5645 review found two semantically-dead variants
+    # (`... and False`, `... and os.environ.get(...)`) that passed every test the
+    # guarded form allowed; with no guard there is nothing to hide behind.
+    _enforce_card_scope(
+        state=state,
+        task_card=task_card,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        repo_root=ROOT,
+        task_path=config.task_path,
+        paths=resolved_paths,
+    )
     if head_sha == base_sha:
         _noop_handler = _dispatch_single_round_phase("worker", "no_change_success")
         if _noop_handler is not None:
