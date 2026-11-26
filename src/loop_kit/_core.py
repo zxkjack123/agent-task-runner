@@ -7295,7 +7295,7 @@ def _build_task_packet(task_card: TaskCard, round_num: int, paths: LoopPaths | N
         "uv run python -m py_compile src/loop_kit/orchestrator.py",
     ]
 
-    return {
+    packet: TaskPacket = {
         "target_files": target_files,
         "target_symbols": target_symbols,
         "invariants": invariants,
@@ -7303,6 +7303,70 @@ def _build_task_packet(task_card: TaskCard, round_num: int, paths: LoopPaths | N
         "known_risks": known_risks,
         "commands_to_run": commands_to_run,
     }
+    return _trim_packet_to_bytes(packet)
+
+
+# 条数预算保证不了体积: 1200 条符号若每条都很长, 仍可能越过 5 MB 上限
+# (2026-11-26 独立验收的 R1). 这里按序列化后的真实字节再压一次, 目标取上限的
+# 60%, 给 constraints/invariants 的后续增长与 prompt 渲染留余量.
+_PACKET_BYTES_TARGET = 3 * 1024 * 1024
+
+
+def _packet_bytes(packet: TaskPacket) -> int:
+    """按**落盘口径**量体积: 必须与 `task_packet_path.write_text` 那行完全一致.
+
+    2026-11-26 第三轮独立验收 (B4): 上一版量的是紧凑 dumps, 而落盘用
+    `indent=2` + 尾换行. 缩进对短视频条目的放大幅度最大 (L=1 时 4.00x),
+    于是存在"紧凑 <=3 MiB 未剪枝 / 落盘 >5 MB 被拒"的失败带, 形态与 T-5894
+    原始故障一字不差. 量同口径即闭合.
+    """
+    return len((json.dumps(packet, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+# 可剪字段, 按"信息价值/体积"从低到高收敛: 符号索引最冗余, 文件清单次之,
+# 然后是验收检查与风险提示, 不变量最后. target_files 为空会让 worker 失去落点,
+# 所以它排在 acceptance_checks 之前但不会先于符号被砍光.
+_TRIM_ORDER = ("target_symbols", "target_files", "acceptance_checks", "known_risks", "invariants")
+
+
+def _trim_packet_to_bytes(packet: TaskPacket, target: int | None = None) -> TaskPacket:
+    """字节级兜底: 保证返回包的序列化字节 <= target.
+
+    约定 (2026-11-26 独立验收 B1): 这个函数**必须封闭** -- 任何字段变大都不能
+    让包越界. 上一版只折半 target_symbols/target_files, 卡里的 acceptance_criteria
+    被重复装载时可把包顶到 5 MB 以上, 与 T-5894 原始故障一字不差.
+
+    收敛策略: 按 _TRIM_ORDER 逐字段折半 (每轮至少少一半, 故轮数 <= log2(n)+1),
+    每次都累计真实丢弃数; 全部字段砍空仍超限则抛 ConfigError -- 明确失败而不是
+    写出一个会被下游拒收的超限文件.
+    """
+    limit = _PACKET_BYTES_TARGET if target is None else target
+    if _packet_bytes(packet) <= limit:
+        return packet
+
+    dropped: dict[str, int] = {}
+    for key in _TRIM_ORDER:
+        if _packet_bytes(packet) <= limit:
+            break
+        values = packet[key]  # type: ignore[literal-required]
+        while _packet_bytes(packet) > limit and values:
+            keep = len(values) // 2
+            dropped[key] = dropped.get(key, 0) + (len(values) - keep)
+            values = values[:keep]
+            packet[key] = values  # type: ignore[literal-required]
+        if dropped.get(key):
+            packet[key] = [  # type: ignore[literal-required]
+                *values,
+                f"- ...(字节预算收紧, 另略去 {dropped[key]} 条 {key})",
+            ]
+
+    size = _packet_bytes(packet)
+    if size > limit:
+        raise ConfigError(
+            f"task_packet cannot fit byte budget ({size} bytes > {limit} bytes) "
+            "even after trimming every trimmable field"
+        )
+    return packet
 
 
 def _function_index(path: Path) -> str:
