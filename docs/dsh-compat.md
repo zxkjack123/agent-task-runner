@@ -1,6 +1,7 @@
 # ATR ↔ dsh 构建兼容矩阵（PM #5503）
 
 - 日期：2026-11-13
+- **现行口径**：本文件保留为首版叙述；pin 声明面、启动自检语义与**现行兼容矩阵**以 [`docs/dsh-build-compatibility.md`](dsh-build-compatibility.md) 为准（2026-11-26 起两者若冲突，以该文件为准）。
 - 目的：ATR 的 dsh 通道（`--worker-backend dsh` / `--reviewer-backend dsh`）按**某个** dsh 构建的行为实现，而 profile boot、事件流形态、session 存储路径在构建之间会**静默**不同。本文件记录「哪个 ATR 版本对哪个 dsh 构建做过真实验证」，以及 ATR 侧的 pin 与自检入口。
 - 相关：`docs/atr-dsh-boundary.md`（边界定稿）、`docs/dsh-full-chain-verification.md`（2026-09-05 全链路证据）、`docs/dsh-pilot-report.md`（试点报告）
 
@@ -71,6 +72,7 @@ ATR_DSH_EXPECTED_BUILD=0.0.0-other .venv/bin/python -m loop_kit check-dsh   # �
 ## 5. 遗留（本卡未做，需另开卡）
 
 1. **dispatch 启动时是否强制自检**：本卡只提供可运行入口 `check-dsh`，没有把它接进 `run` 的启动链。理由见 `result.md`：in-process SDK 派发并不调用 `dsh` CLI，把 CLI 版本检查塞进每次 dispatch 会在 SDK-only 环境里制造误报。是否按 `--worker-backend dsh` 条件触发，待裁决。
+   - **2026-11-26 已落地**：启动自检已实现（banner 无条件打印；漂移时按 `run` 是否选择 dsh 通道决定是否中止），入口为 `--dsh-selfcheck` / `--expect`，语义与退出码见 [`docs/dsh-build-compatibility.md`](dsh-build-compatibility.md) §2。
 2. **SDK 版本是否单独 pin**：`deepseek-harness-sdk` 与 dsh CLI 版本号独立演进。当前只打印不比较。
 3. **rc.2-local 的真实 dispatch 验证**：需要一个装了 `deepseek-harness-sdk` 的 venv / 一个切到该构建的 CLI，再做一次全链路，才能把第 3 行从 ❌ 变 ⚠️/✅。
 4. **`tool_guard` / approval 插件面**：dsh 构建差异对沙箱、审批行为的影响未纳入本矩阵（见 `docs/dsh-sandbox-assessment.md`）。

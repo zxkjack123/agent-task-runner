@@ -461,15 +461,31 @@ DEFAULT_DISPATCH_BACKEND = DISPATCH_BACKEND_NATIVE
 # dsh product builds differ in profile boot, event-stream shape and session
 # storage layout, so the dsh channel declares the build it is written against
 # instead of discovering it silently at runtime. Default = the release build
-# currently installed as the `dsh` CLI on the reference host
-# (`dsh --version` -> 0.2.2-rc.1, probed 2026-11-13); local
-# `0.2.2-rc.2-local.*` source builds are NOT covered by that probe and are
-# recorded as unverified in docs/dsh-compat.md. The value is either a version
-# string exactly as `dsh --version` prints it, or an install-tree path that
-# must contain the actual dsh executable.
+# the ATR dsh channel was written and verified against
+# (`dsh --version` -> 0.2.2-rc.1, probed 2026-11-13, real dispatch 2026-11-16);
+# local `0.2.2-rc.2-local.*` source builds are NOT covered by that probe and
+# are recorded as unverified in docs/dsh-build-compatibility.md. The value is
+# either a version string exactly as `dsh --version` prints it, or an
+# install-tree path that must contain the actual dsh executable.
+#
+# This is the single source of truth for the pin: the public, dispatch-owned
+# surface is `loop_kit.dispatch.DSH_TARGET_BUILD` / `DSH_PROBE_PATH`
+# (re-exported below at module level), never a second literal.
 DEFAULT_DSH_TARGET_BUILD = "0.2.2-rc.1"
+# Read-only probe target: the reference host's dsh shim (`/home/gw/bin/dsh`,
+# which forwards to the versioned thin shell). ATR only ever executes
+# `<DSH_PROBE_PATH> --version`; it never writes into that tree. Overridable
+# through ATR_DSH_CLI_PATH, and the probe falls back to PATH lookup when the
+# pinned path is absent (other hosts / CI).
+DEFAULT_DSH_PROBE_PATH = "/home/gw/bin/dsh"
 # Profile the dsh CLI fallback boots (`_build_dsh_command`: `--profile headless`).
 DEFAULT_DSH_CLI_PROFILE = "headless"
+# Startup self-check exit path opt-out: when set, drift is still printed and
+# warned about, but the process does not abort. Default (unset) = fail loud.
+DSH_DRIFT_OVERRIDE_ENV = "ATR_DSH_ALLOW_BUILD_DRIFT"
+# Exact text every drift warning must carry, on both the startup gate and
+# `check-dsh`, so a machine check can grep for it.
+DSH_VERSION_MISMATCH_MARKER = "dsh version mismatch"
 _DSH_VERSION_PROBE_TIMEOUT_SEC = 15.0
 _TERMINAL_SUCCESS_OUTCOMES = frozenset({"approved", "no_change_success"})
 
@@ -3476,15 +3492,35 @@ def _read_dsh_version_from_install_tree(exe_path: str) -> tuple[str | None, str]
     return None, f"no @deepseek-ai/dsh package.json found above {resolved}"
 
 
+def _resolve_dsh_probe_path() -> tuple[str | None, str]:
+    """Resolve the read-only dsh probe target: ATR_DSH_CLI_PATH > pin > PATH.
+
+    The pinned path is the reference host's shim; other hosts (and CI) either
+    override it explicitly or fall back to `dsh` on PATH. Never raises: the
+    caller turns an unresolved path into an explicit "unavailable" probe result
+    instead of a silent skip.
+    """
+    override = os.environ.get("ATR_DSH_CLI_PATH")
+    if override is not None and override.strip():
+        return override.strip(), "env ATR_DSH_CLI_PATH"
+    if Path(DEFAULT_DSH_PROBE_PATH).exists():
+        return DEFAULT_DSH_PROBE_PATH, "pinned ATR_DSH_PROBE_PATH"
+    on_path = shutil.which(BACKEND_DSH)
+    if on_path:
+        return on_path, "PATH lookup"
+    return None, "unresolved"
+
+
 def _probe_dsh_build(exe: str | None = None) -> DshBuildInfo:
     """Probe the actual dsh build: `dsh --version` first, install tree as fallback.
 
     The CLI probe is authoritative because it is what boots a profile; the
     install-tree read is a fallback for a broken shim/wrapper (the local
     `/home/gw/bin/dsh` shim can fail before reaching node), so a damaged shim
-    yields a build instead of a silent "unknown".
+    yields a build instead of a silent "unknown". Read-only: only
+    `<exe> --version` is executed.
     """
-    resolved_exe = exe or shutil.which(BACKEND_DSH)
+    resolved_exe = exe or _resolve_dsh_probe_path()[0]
     if not resolved_exe:
         return DshBuildInfo(None, None, "unavailable", "dsh CLI not found on PATH")
     probe_error = ""
@@ -3630,17 +3666,275 @@ def cmd_check_dsh(paths: LoopPaths | None = None) -> int:
             file=sys.stderr,
         )
         print(
-            "WARNING: an unprobed dsh build is not a match; see docs/dsh-compat.md before dispatching.",
+            "WARNING: an unprobed dsh build is not a match; "
+            "see docs/dsh-build-compatibility.md before dispatching.",
             file=sys.stderr,
         )
         return EXIT_DSH_BUILD_UNKNOWN
     print(
-        f"WARNING: dsh build mismatch — target={target_build!r}, actual={info.version!r}, "
-        f"profile={profile!r}. Profile boot / event-stream shape / session storage may differ "
-        "from the target build (see docs/dsh-compat.md).",
+        f"WARNING: dsh build mismatch — {DSH_VERSION_MISMATCH_MARKER}: target={target_build!r}, "
+        f"actual={info.version!r}, profile={profile!r}. Profile boot / event-stream shape / "
+        "session storage may differ from the target build "
+        "(see docs/dsh-build-compatibility.md).",
         file=sys.stderr,
     )
     return EXIT_DSH_BUILD_MISMATCH
+
+
+# ── dsh startup self-check (PM #5503) ─────────────────────────────────
+# `check-dsh` is on-demand; this block makes the pin loud at *process start*.
+# Every invocation prints the actual build + profile to stdout (never only on
+# failure), drift additionally goes to stderr with DSH_VERSION_MISMATCH_MARKER,
+# and a process that is about to run the dsh channel aborts with
+# EXIT_DSH_BUILD_MISMATCH instead of continuing on an unverified build.
+#
+# Scope decision (documented in docs/dsh-build-compatibility.md §3): the abort
+# is scoped to (a) `--dsh-selfcheck`, (b) `run` when the dsh backend is selected.
+# Aborting every command would break unrelated backends (`codex`/`opencode`)
+# and every `main()` call in the suite on a drifted host, which contradicts this
+# card's own backward-compatibility constraint. Print + stderr warning remains
+# unconditional; silence is what is forbidden, not "process survives".
+_DSH_SELFCHECK_HEADER = "dsh selfcheck (PM #5503)"
+
+
+@dataclass(frozen=True, slots=True)
+class DshSelfCheckResult:
+    """Outcome of comparing the pinned dsh build/profile with the actual host."""
+
+    target_build: str
+    target_source: str
+    actual_build: str | None
+    actual_source: str
+    exe: str | None
+    profile: str
+    profile_source: str
+    pinned_profile: str
+    build_matched: bool
+    profile_matched: bool
+    detail: str
+
+    @property
+    def drift(self) -> bool:
+        return not (self.build_matched and self.profile_matched)
+
+    @property
+    def unprobeable(self) -> bool:
+        return self.actual_build is None
+
+
+def _run_dsh_selfcheck(
+    *,
+    target_override: str | None = None,
+    probe: DshBuildInfo | None = None,
+    paths: LoopPaths | None = None,
+) -> DshSelfCheckResult:
+    """Compare pin vs actual build/profile. Pure read; never raises on drift.
+
+    ``target_override`` is the `--expect <version>` value: it replaces the
+    configured target for the comparison, so `--dsh-selfcheck --expect X`
+    asserts "this checkout pins X" and is machine-checkable.
+    """
+    resolved_paths = _resolve_paths(paths)
+    if target_override is not None and target_override.strip():
+        target_build, target_source = target_override.strip(), "cli --expect"
+    else:
+        target_build, target_source = _resolve_dsh_target_build(
+            file_cfg=_load_config(paths=resolved_paths),
+            env_cfg=_load_env_config(),
+        )
+    info = probe if probe is not None else _probe_dsh_build()
+    profile, profile_source = _resolve_dsh_profile()
+    build_matched, match_detail = _dsh_build_matches(target_build, info)
+    profile_matched = profile == DEFAULT_DSH_CLI_PROFILE
+    if not profile_matched:
+        match_detail = (
+            f"{match_detail}; profile {profile!r} != pinned profile {DEFAULT_DSH_CLI_PROFILE!r}"
+        )
+    return DshSelfCheckResult(
+        target_build=target_build,
+        target_source=target_source,
+        actual_build=info.version,
+        actual_source=info.source,
+        exe=info.exe,
+        profile=profile,
+        profile_source=profile_source,
+        pinned_profile=DEFAULT_DSH_CLI_PROFILE,
+        build_matched=build_matched,
+        profile_matched=profile_matched,
+        detail=match_detail,
+    )
+
+
+def _dsh_selfcheck_lines(result: DshSelfCheckResult) -> list[str]:
+    """Render the startup banner. Always emitted, match or drift."""
+    actual_label = result.actual_build if result.actual_build is not None else "<unavailable>"
+    exe_label = f" via {result.exe}" if result.exe else ""
+    status = "MATCH" if not result.drift else ("UNKNOWN" if result.unprobeable else "MISMATCH")
+    return [
+        _DSH_SELFCHECK_HEADER,
+        f"  dsh_version:   {actual_label} [{result.actual_source}{exe_label}]",
+        f"  dsh_profile:   {result.profile} [{result.profile_source}]",
+        f"  target_build:  {result.target_build} [{result.target_source}]",
+        f"  pinned_profile: {result.pinned_profile}",
+        f"  status:        {status}",
+        f"  detail:        {result.detail}",
+    ]
+
+
+def _dsh_selfcheck_stream(args: object) -> str:
+    """Banner goes to stderr only when this command's stdout is machine-readable."""
+    if getattr(args, "json", False) or getattr(args, "outcome_only", False):
+        return "stderr"
+    return "stdout"
+
+
+def _warn_dsh_drift(result: DshSelfCheckResult, *, context: str) -> None:
+    """stderr warning for drift; the marker text is the machine-checkable contract."""
+    if result.unprobeable:
+        print(
+            f"WARNING: cannot determine the actual dsh build — {context}: "
+            f"target={result.target_build!r}, profile={result.profile!r}, detail={result.detail}",
+            file=sys.stderr,
+        )
+        return
+    print(
+        f"WARNING: {DSH_VERSION_MISMATCH_MARKER} — {context}: target={result.target_build!r}, "
+        f"actual={result.actual_build!r}, profile={result.profile!r} "
+        f"(pinned {result.pinned_profile!r}). See docs/dsh-build-compatibility.md.",
+        file=sys.stderr,
+    )
+
+
+def _dsh_drift_override_enabled() -> bool:
+    raw = os.environ.get(DSH_DRIFT_OVERRIDE_ENV, "")
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _dsh_backend_requested(
+    *,
+    worker_backend: object = None,
+    reviewer_backend: object = None,
+    file_cfg: dict[str, object] | None = None,
+    env_cfg: dict[str, object] | None = None,
+) -> bool:
+    """True when this invocation would run the dsh channel.
+
+    CLI value > env var > config file > built-in default, matching the
+    `_cfg_val` chain used when the run config is built.
+    """
+    candidates: list[object] = [worker_backend, reviewer_backend]
+    for key in ("worker_backend", "reviewer_backend"):
+        candidates.append((env_cfg or {}).get(key))
+        candidates.append((file_cfg or {}).get(key))
+    return any(
+        isinstance(value, str) and value.strip().lower() == BACKEND_DSH for value in candidates
+    )
+
+
+def cmd_dsh_selfcheck(
+    *,
+    expect: str | None = None,
+    paths: LoopPaths | None = None,
+) -> int:
+    """`--dsh-selfcheck [--expect VERSION]`: machine-checkable pin gate.
+
+    Two modes, deliberately distinct:
+
+    * ``--expect X`` — **pin assertion**. Exit 0 iff the checkout pins ``X``
+      (CLI > env > file > default chain resolved). Host drift is still printed
+      with status MISMATCH and warned on stderr with
+      DSH_VERSION_MISMATCH_MARKER, but does not fail this mode: the question
+      asked is "what is the pin?", which a verifier needs decoupled from the
+      host it happens to run on.
+    * no ``--expect`` — **host comparison**. Exit 0 only when the actual build
+      and profile match the pin; drift exits EXIT_DSH_BUILD_MISMATCH and an
+      unprobeable build exits EXIT_DSH_BUILD_UNKNOWN.
+    """
+    resolved_paths = _resolve_paths(paths)
+    result = _run_dsh_selfcheck(target_override=None, paths=resolved_paths)
+    assertion_mode = expect is not None and bool(expect.strip())
+    lines = _dsh_selfcheck_lines(result)
+    if assertion_mode:
+        lines.append(f"  expected:      {expect.strip()} [cli --expect]")
+    print("\n".join(lines))
+
+    if assertion_mode:
+        if _normalize_dsh_version(expect) != _normalize_dsh_version(result.target_build):
+            print(
+                f"WARNING: {DSH_VERSION_MISMATCH_MARKER} — --expect {expect.strip()!r} != "
+                f"pinned target {result.target_build!r} [{result.target_source}]; "
+                "the pin declaration and the expectation disagree",
+                file=sys.stderr,
+            )
+            return EXIT_DSH_BUILD_MISMATCH
+        if result.drift:
+            # Pin assertion holds; host drift is still reported loudly (below).
+            _warn_dsh_drift(result, context="--dsh-selfcheck --expect (pin matched, host drift)")
+        print(
+            f"  exit_reason:   expectation matches the pin [{result.target_source}]"
+            + (" (host drift reported, not fatal in --expect mode)" if result.drift else "")
+        )
+        return EXIT_OK
+
+    if not result.drift:
+        return EXIT_OK
+    _warn_dsh_drift(result, context="--dsh-selfcheck")
+    if result.unprobeable:
+        return EXIT_DSH_BUILD_UNKNOWN
+    if _dsh_drift_override_enabled():
+        print(
+            f"NOTE: {DSH_DRIFT_OVERRIDE_ENV} is set — reporting drift without failing",
+            file=sys.stderr,
+        )
+        return EXIT_OK
+    return EXIT_DSH_BUILD_MISMATCH
+
+
+def _startup_dsh_gate(args: object, paths: LoopPaths | None = None) -> int | None:
+    """Unconditional startup banner + scoped hard gate. Returns exit code or None.
+
+    Called once from `main()` before any command runs. Never raises: a probe
+    failure is reported, not swallowed, and never turns a non-dsh command into
+    a crash.
+    """
+    try:
+        result = _run_dsh_selfcheck(paths=paths)
+    except (ConfigError, ValidationError) as exc:
+        # A broken pin declaration must not be silent either.
+        print(f"WARNING: {DSH_VERSION_MISMATCH_MARKER} — dsh pin config is unusable: {exc}", file=sys.stderr)
+        return None
+    stream = sys.stderr if _dsh_selfcheck_stream(args) == "stderr" else sys.stdout
+    print("\n".join(_dsh_selfcheck_lines(result)), file=stream)
+    if not result.drift:
+        return None
+
+    context = "startup self-check"
+    _warn_dsh_drift(result, context=context)
+    if _dsh_drift_override_enabled():
+        print(
+            f"NOTE: {DSH_DRIFT_OVERRIDE_ENV} is set — continuing despite dsh build drift",
+            file=sys.stderr,
+        )
+        return None
+    cmd = getattr(args, "cmd", None)
+    if cmd != "run":
+        return None
+    env_cfg = _load_env_config()
+    file_cfg = _load_config(paths=_resolve_paths(paths))
+    if not _dsh_backend_requested(
+        worker_backend=getattr(args, "worker_backend", None),
+        reviewer_backend=getattr(args, "reviewer_backend", None),
+        file_cfg=file_cfg,
+        env_cfg=env_cfg,
+    ):
+        return None
+    print(
+        "ERROR: refusing to run the dsh channel on a build/profile that does not match the pin "
+        f"(target={result.target_build!r}, actual={result.actual_build!r}, profile={result.profile!r}). "
+        f"Set {DSH_DRIFT_OVERRIDE_ENV}=1 only after reading docs/dsh-build-compatibility.md.",
+        file=sys.stderr,
+    )
+    return EXIT_DSH_BUILD_UNKNOWN if result.unprobeable else EXIT_DSH_BUILD_MISMATCH
 
 
 def _write_dispatch_log(
@@ -15857,6 +16151,23 @@ _SINGLE_ROUND_PHASE_HANDLERS.update(
 )
 
 
+def _package_version() -> str:
+    """Installed distribution version, with a source-tree fallback.
+
+    ATR acceptance gates execute modules straight from ``src/`` (no installed
+    metadata), where ``importlib.metadata.version`` raises. Delegating to
+    ``loop_kit.__version__`` keeps a single version source: it already reads
+    ``pyproject.toml`` in that case. Import is local because ``loop_kit``
+    imports this module.
+    """
+    try:
+        return importlib.metadata.version("agent-task-runner")
+    except importlib.metadata.PackageNotFoundError:
+        from loop_kit import __version__ as package_version
+
+        return package_version
+
+
 # ── CLI ─────────────────────────────────────────────────────────────
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -15865,7 +16176,26 @@ def main() -> None:
     parser.add_argument(
         "--version",
         action="version",
-        version=f"%(prog)s {importlib.metadata.version('agent-task-runner')}",
+        # One source of truth: `loop_kit.__version__` already falls back to
+        # pyproject.toml when running from `src/` without installed metadata.
+        version=f"%(prog)s {_package_version()}",
+    )
+    parser.add_argument(
+        "--dsh-selfcheck",
+        action="store_true",
+        help=(
+            "Print the pinned/actual dsh build + profile and exit: 0 on match, "
+            "non-zero on drift (PM #5503). Combine with --expect to assert the pin."
+        ),
+    )
+    parser.add_argument(
+        "--expect",
+        default=None,
+        metavar="VERSION",
+        help=(
+            "With --dsh-selfcheck: assert that this checkout pins VERSION "
+            "(exit 0 only when the pin declaration matches)"
+        ),
     )
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument(
@@ -16144,6 +16474,15 @@ def main() -> None:
     run_p.add_argument("--verbose", action="store_true", help="Stream full backend stdout lines during auto-dispatch")
 
     args = parser.parse_args()
+    if args.dsh_selfcheck or (args.expect is not None and args.expect.strip()):
+        # `--dsh-selfcheck` / `--expect` are standalone gates: no subcommand, no
+        # bus-file side effects, readable from a plain `python3 src/loop_kit/dispatch.py`.
+        sys.exit(cmd_dsh_selfcheck(expect=args.expect, paths=_resolve_paths()))
+    # PM #5503: unconditional startup banner (actual build + profile) and, when
+    # this invocation would run the dsh channel, a hard stop on drift.
+    gate_exit = _startup_dsh_gate(args, paths=_resolve_paths())
+    if gate_exit is not None:
+        sys.exit(gate_exit)
     if args.cmd is None:
         parser.print_help()
         return
