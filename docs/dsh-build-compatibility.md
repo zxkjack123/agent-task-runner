@@ -1,10 +1,10 @@
 # ATR ↔ dsh 构建兼容矩阵（PM #5503）
 
 - 日期：2026-11-26（首版 2026-11-13，本次补启动自检与真实现状复核）
-- 权威口径：[`docs/dsh-compat.md`](dsh-compat.md) 是同一 pin 的历史叙述版；**本文件是 pin 的可机检说明 + 兼容矩阵**。两份若冲突，以本文件的矩阵列与判定口径为准。
+- 权威口径：[`docs/dsh-compat.md`](dsh-compat.md) 是同一 pin 的历史叙述版；**本文件是 pin 的可机检说明 + 兼容矩阵**。两份若冲突，以本文件的矩阵列与判定口径为准。pin 声明在代码里只有一处字面量（`loop_kit._core.DEFAULT_DSH_TARGET_BUILD` / `DEFAULT_DSH_PROBE_PATH`），本文件只解释、不另立取值。
 - 目的：ATR 的 dsh 通道（`--worker-backend dsh` / `--reviewer-backend dsh`）按**某个** dsh 构建的行为实现，而 profile boot、事件流形态、session 存储路径在构建之间会**静默**不同。本文件记录「哪个 ATR 版本对哪个 dsh 构建**真实做过** dispatch 验证」，以及 ATR 侧的 pin 声明面与自检入口。
 
-## 1. pin 声明面（单一真源）
+## pin 声明面（单一真源）
 
 | 面 | 位置 | 取值 |
 |---|---|---|
@@ -18,7 +18,7 @@
 - 紧急降级：`ATR_DSH_ALLOW_BUILD_DRIFT=1` 保留打印与告警，但不中止进程。仅用于「已知漂移且愿意承担」的临时场景，默认**不**设置。
 - 版本比较是**精确匹配**（允许 `v` 前缀），不做前缀/子串模糊匹配：近似命中正是这个 pin 要防的静默漂移。写 `0.2.2-rc.2-local` 而实际是 `0.2.2-rc.2-local.fe53a98` 会判 MISMATCH，必须写全。
 
-## 2. 启动自检与退出码
+## 启动自检与退出码
 
 进程启动即打印（**无条件**，不是只在失败时打印），`stream` 见下表：
 
@@ -54,7 +54,7 @@ python3 src/loop_kit/dispatch.py --dsh-selfcheck --expect 0.2.2-rc.9   # -> 8：
 
 - banner 在 `status --json` / `--outcome-only` 这类机器可读输出时改走 stderr，避免污染 JSON。
 
-## 3. 兼容矩阵
+## 兼容矩阵
 
 判定口径（本表唯一口径）：
 
@@ -74,9 +74,9 @@ python3 src/loop_kit/dispatch.py --dsh-selfcheck --expect 0.2.2-rc.9   # -> 8：
 
 - 本机 CLI（pin 时的参考构建）为 **0.2.2-rc.1**；仓内 checkout 与 GUI 用的是 **0.2.2-rc.2-local**（`0.2.2-rc.2-local.fe53a98`）。两者不是同一构建，pin 只覆盖前者。
 - 2026-11-26 复核时 `/home/gw/bin/dsh --version` 已返回 **0.2.2-rc.3**（shim 在 2026-11-22 改造为转发 `~/.local/bin/dsh` 版本薄壳），即 pin 与现场**已漂移**；上表最后一行因此是 ❌ 未验证，而非「支持 rc.3」。
-- 因此在本机直接跑 `run --worker-backend dsh` 会按 §2 被门拦下（exit 8）；这是**预期行为**，不是故障。要放行须先补一次 rc.3 的真实 dispatch 并把上表对应行升级，或显式设置 `ATR_DSH_ALLOW_BUILD_DRIFT=1`（临时、留痕）。
+- 因此在本机直接跑 `run --worker-backend dsh` 会按上文「启动自检与退出码」被门拦下（exit 8）；这是**预期行为**，不是故障。要放行须先补一次 rc.3 的真实 dispatch 并把上表对应行升级，或显式设置 `ATR_DSH_ALLOW_BUILD_DRIFT=1`（临时、留痕）。
 
-## 4. 怎么新增一行（判定纪律）
+## 怎么新增一行（判定纪律）
 
 1. 先在目标构建上跑 `--dsh-selfcheck`，把 `dsh_version` / `dsh_profile` / `target_build` / `status` 四行原文贴进证据。
 2. 再做**真实 dispatch**（worker + reviewer 各 1 次，轮次有终局），保存 `.loop/logs/` 关键行 + `state.json` 终局 + `summary.json`。
@@ -85,14 +85,14 @@ python3 src/loop_kit/dispatch.py --dsh-selfcheck --expect 0.2.2-rc.9   # -> 8：
 
 **不要把只探测过、或只跑过别的 tree 的构建写成已验证** —— 这正是本卡要修的病。
 
-## 5. 已知不覆盖范围
+## 已知不覆盖范围
 
 - 不覆盖 dsh profile 内部插件组合（`cordis.patch.yml` / persona / skills）差异：同一构建不同 profile 仍可能行为不同，本表只钉 `headless`。
 - 不覆盖 session 存储路径迁移（`DSH_SESSION_ROOT` 注入 vs CLI 默认）。
 - 不覆盖多轮 / lane 并行模式的 dsh 真机验证（2026-09-05 与 2026-11-16 两次都是 serial 单轮）。
 - `sdk:` 行（`deepseek-harness-sdk`）仅作关联诊断，不参与 pin 比较：它与 dsh CLI 产品独立版本号。
 
-## 6. 遗留（本卡未做）
+## 遗留（本卡未做）
 
 1. **rc.3 与 rc.2-local 的真实 dispatch 验证**：需各做一次全链路才能把上表对应行从 ❌ 升级。
 2. **SDK 版本是否单独 pin**：当前只打印不比较；if in-process 路径重新启用，需要独立 pin。

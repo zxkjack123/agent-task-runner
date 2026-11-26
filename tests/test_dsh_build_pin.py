@@ -6,9 +6,12 @@ Covers the three acceptance surfaces:
   and rejects blank values.
 * AC2 — ``check-dsh`` prints the *actual* build + profile and warns loudly
   (stderr + non-zero exit) on drift; an unprobeable build never passes.
-* AC3 — the compat matrix (``docs/dsh-compat.md``) is documentation-only; the
-  probe helpers it relies on (``dsh --version`` / install-tree manifest) are
-  unit-tested here.
+* AC4 — the startup self-check prints the actual build + profile on **every**
+  process start, and `--dsh-selfcheck [--expect VERSION]` is the machine
+  checkable gate the card requires (``--expect`` asserts the pin, not the host).
+* AC5 — the compat matrix lives in ``docs/dsh-build-compatibility.md`` and is
+  documentation-only; the probe helpers it relies on (``dsh --version`` /
+  install-tree manifest) are unit-tested here.
 
 No test shells out to a real ``dsh`` binary: probes are either monkeypatched or
 pointed at throwaway stub executables created under ``tmp_path``.
@@ -19,13 +22,17 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from loop_kit import dispatch as dispatch_module
 from loop_kit import orchestrator
 
 _ENV_VARS = (
     "ATR_DSH_EXPECTED_BUILD",
+    "ATR_DSH_CLI_PATH",
+    "ATR_DSH_ALLOW_BUILD_DRIFT",
     "LOOP_DSH_TARGET_BUILD",
     "ATR_DSH_PROFILE",
     "DSH_PROFILE",
@@ -257,3 +264,211 @@ def test_version_target_requires_exact_match() -> None:
     # pin exists to catch.
     assert not orchestrator._dsh_build_matches("0.2.2-rc.2-local", info)[0]
     assert not orchestrator._dsh_build_matches("", info)[0]
+
+
+# ── AC4: module-level pin declaration on the dispatch module ─────────
+
+
+def test_dispatch_module_declares_the_pin() -> None:
+    """The pin must be importable from the dispatch module, not only _core."""
+
+    assert dispatch_module.DSH_TARGET_BUILD == orchestrator.DEFAULT_DSH_TARGET_BUILD
+    assert dispatch_module.DSH_PROBE_PATH == orchestrator.DEFAULT_DSH_PROBE_PATH
+    assert dispatch_module.DSH_PINNED_PROFILE == orchestrator.DEFAULT_DSH_CLI_PROFILE
+    assert dispatch_module.DSH_TARGET_BUILD.strip() != ""
+    assert dispatch_module.DSH_PROBE_PATH.startswith("/")
+
+    summary = dispatch_module.dsh_pin_summary()
+    assert orchestrator.DSH_VERSION_MISMATCH_MARKER in summary
+    assert dispatch_module.DSH_TARGET_BUILD in summary
+
+
+# ── AC4: startup self-check is unconditional, drift is loud ──────────
+
+
+def _args(**overrides) -> SimpleNamespace:
+    base = {
+        "cmd": "status",
+        "json": False,
+        "outcome_only": False,
+        "worker_backend": None,
+        "reviewer_backend": None,
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def test_startup_gate_prints_build_and_profile_even_when_matching(monkeypatch, capsys) -> None:
+    _patch_probe(monkeypatch, _build_info())
+
+    assert orchestrator._startup_dsh_gate(_args()) is None
+
+    captured = capsys.readouterr()
+    assert "dsh_version:   0.2.2-rc.1" in captured.out
+    assert f"dsh_profile:   {orchestrator.DEFAULT_DSH_CLI_PROFILE}" in captured.out
+    assert "status:        MATCH" in captured.out
+    assert captured.err == ""
+
+
+def test_startup_gate_warns_with_marker_and_keeps_unrelated_commands_alive(
+    monkeypatch, capsys
+) -> None:
+    _patch_probe(monkeypatch, _build_info(version="0.2.2-rc.3"))
+
+    # A non-dsh command must still run: warn, but do not block.
+    assert orchestrator._startup_dsh_gate(_args(cmd="status")) is None
+
+    captured = capsys.readouterr()
+    assert "actual_build" not in captured.out  # selfcheck banner uses dsh_version
+    assert "dsh_version:   0.2.2-rc.3" in captured.out
+    assert "status:        MISMATCH" in captured.out
+    assert orchestrator.DSH_VERSION_MISMATCH_MARKER in captured.err
+
+
+def test_startup_gate_blocks_the_dsh_channel_with_non_zero_exit(monkeypatch, capsys) -> None:
+    _patch_probe(monkeypatch, _build_info(version="0.2.2-rc.3"))
+
+    code = orchestrator._startup_dsh_gate(_args(cmd="run", worker_backend="dsh"))
+
+    assert code == orchestrator.EXIT_DSH_BUILD_MISMATCH
+    captured = capsys.readouterr()
+    assert orchestrator.DSH_VERSION_MISMATCH_MARKER in captured.err
+    assert "refusing to run the dsh channel" in captured.err
+
+
+def test_startup_gate_does_not_block_run_on_a_different_backend(monkeypatch, capsys) -> None:
+    _patch_probe(monkeypatch, _build_info(version="0.2.2-rc.3"))
+
+    assert orchestrator._startup_dsh_gate(_args(cmd="run", worker_backend="codex")) is None
+
+    assert orchestrator.DSH_VERSION_MISMATCH_MARKER in capsys.readouterr().err
+
+
+def test_startup_gate_unknown_build_blocks_with_unknown_exit(monkeypatch, capsys) -> None:
+    _patch_probe(monkeypatch, orchestrator.DshBuildInfo(None, None, "unavailable", "no dsh"))
+
+    code = orchestrator._startup_dsh_gate(_args(cmd="run", reviewer_backend="dsh"))
+
+    assert code == orchestrator.EXIT_DSH_BUILD_UNKNOWN
+    assert "cannot determine the actual dsh build" in capsys.readouterr().err
+
+
+def test_drift_override_env_still_warns_but_continues(monkeypatch, capsys) -> None:
+    monkeypatch.setenv("ATR_DSH_ALLOW_BUILD_DRIFT", "1")
+    _patch_probe(monkeypatch, _build_info(version="0.2.2-rc.3"))
+
+    assert orchestrator._startup_dsh_gate(_args(cmd="run", worker_backend="dsh")) is None
+
+    captured = capsys.readouterr()
+    assert orchestrator.DSH_VERSION_MISMATCH_MARKER in captured.err
+    assert "continuing despite dsh build drift" in captured.err
+
+
+# ── AC4: --dsh-selfcheck / --expect gate ─────────────────────────────
+
+
+def test_dsh_selfcheck_expect_matching_pin_exits_zero(monkeypatch, capsys) -> None:
+    _patch_probe(monkeypatch, _build_info(version="0.2.2-rc.3"))
+
+    code = orchestrator.cmd_dsh_selfcheck(expect=orchestrator.DEFAULT_DSH_TARGET_BUILD)
+
+    assert code == orchestrator.EXIT_OK
+    captured = capsys.readouterr()
+    assert "expectation matches the pin" in captured.out
+    # Host drift is still reported: silence is what the card forbids.
+    assert orchestrator.DSH_VERSION_MISMATCH_MARKER in captured.err
+
+
+def test_dsh_selfcheck_expect_not_matching_pin_exits_non_zero(monkeypatch, capsys) -> None:
+    _patch_probe(monkeypatch, _build_info())
+
+    code = orchestrator.cmd_dsh_selfcheck(expect="0.0.0-not-the-pin")
+
+    assert code == orchestrator.EXIT_DSH_BUILD_MISMATCH
+    assert orchestrator.DSH_VERSION_MISMATCH_MARKER in capsys.readouterr().err
+
+
+def test_dsh_selfcheck_without_expect_compares_host(monkeypatch, capsys) -> None:
+    _patch_probe(monkeypatch, _build_info())
+
+    assert orchestrator.cmd_dsh_selfcheck() == orchestrator.EXIT_OK
+    assert "status:        MATCH" in capsys.readouterr().out
+
+    _patch_probe(monkeypatch, _build_info(version="0.2.2-rc.3"))
+    assert orchestrator.cmd_dsh_selfcheck() == orchestrator.EXIT_DSH_BUILD_MISMATCH
+
+
+def test_main_routes_dsh_selfcheck_with_expect(monkeypatch, capsys) -> None:
+    _patch_probe(monkeypatch, _build_info(version="0.2.2-rc.3"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["loop_kit", "--dsh-selfcheck", "--expect", orchestrator.DEFAULT_DSH_TARGET_BUILD],
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        orchestrator.main()
+
+    assert exit_info.value.code == orchestrator.EXIT_OK
+    assert "dsh selfcheck (PM #5503)" in capsys.readouterr().out
+
+
+# ── AC5: compat matrix doc is machine-checkable ──────────────────────
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_COMPAT_DOC = _REPO_ROOT / "docs" / "dsh-build-compatibility.md"
+
+
+def test_compat_matrix_doc_exists_and_has_the_matrix_section() -> None:
+    assert _COMPAT_DOC.is_file()
+    text = _COMPAT_DOC.read_text(encoding="utf-8")
+    assert "## 兼容矩阵" in text
+
+    matrix = text.split("## 兼容矩阵", 1)[1]
+    # Only the matrix body counts: stop at the next level-2 heading.
+    matrix_body = matrix.split("\n## ", 1)[0]
+    assert "ATR 版本" in matrix_body
+    assert "dsh 构建" in matrix_body
+    assert "是否真实做过 dispatch 验证" in matrix_body
+    assert "0.2.2-rc.1" in matrix_body
+    assert "0.2.2-rc.2-local" in matrix_body
+    assert "未验证" in matrix_body
+
+
+def test_compat_matrix_marks_probe_only_rows_as_unverified() -> None:
+    text = _COMPAT_DOC.read_text(encoding="utf-8")
+    rows = [line for line in text.splitlines() if line.startswith("| ") and "|" in line[2:]]
+
+    # Any row that never ran a real dispatch must say 未验证.
+    for row in rows:
+        if "仅探测" in row:
+            assert "✅ 已验证" not in row, row
+
+
+def test_standalone_script_selfcheck_expect_exits_zero() -> None:
+    """AC: `python3 src/loop_kit/dispatch.py --dsh-selfcheck --expect <pin>` -> 0.
+
+    This is the exact command the card puts in its acceptance list, so it is
+    run here rather than reimplemented through an import.
+    """
+
+    import subprocess
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(_REPO_ROOT / "src" / "loop_kit" / "dispatch.py"),
+            "--dsh-selfcheck",
+            "--expect",
+            orchestrator.DEFAULT_DSH_TARGET_BUILD,
+        ],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "dsh selfcheck (PM #5503)" in completed.stdout
+    assert "expectation matches the pin" in completed.stdout
