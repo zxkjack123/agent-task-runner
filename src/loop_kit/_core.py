@@ -483,6 +483,15 @@ DEFAULT_DSH_CLI_PROFILE = "headless"
 # Startup self-check exit path opt-out: when set, drift is still printed and
 # warned about, but the process does not abort. Default (unset) = fail loud.
 DSH_DRIFT_OVERRIDE_ENV = "ATR_DSH_ALLOW_BUILD_DRIFT"
+# Suite kill-switch for the *startup banner only* (PM #5503). Turning it on
+# suppresses the per-process banner and probe; it deliberately does NOT affect
+# `--dsh-selfcheck` / `check-dsh` / the dsh-channel gate, so the pin can still
+# be verified. Needed because the banner's hard-stop path is evaluated in
+# `main()`, and a drifted host would otherwise turn every `main()` assertion in
+# the suite into an environment-dependent failure (the "tests red because the
+# machine changed" trap this pin exists to avoid). A single probe per process
+# is also cached, so callers do not pay one subprocess each.
+DSH_SKIP_STARTUP_BANNER_ENV = "ATR_DSH_SKIP_STARTUP_BANNER"
 # Exact text every drift warning must carry, on both the startup gate and
 # `check-dsh`, so a machine check can grep for it.
 DSH_VERSION_MISMATCH_MARKER = "dsh version mismatch"
@@ -3896,7 +3905,14 @@ def _startup_dsh_gate(args: object, paths: LoopPaths | None = None) -> int | Non
     Called once from `main()` before any command runs. Never raises: a probe
     failure is reported, not swallowed, and never turns a non-dsh command into
     a crash.
+
+    ``ATR_DSH_SKIP_STARTUP_BANNER`` is the suite/embedding opt-out for the
+    banner itself: it skips the probe *and* the gate. Every explicit entry
+    (`--dsh-selfcheck`, `check-dsh`, and the dsh-channel refusal) keeps working,
+    so opting out of the banner cannot be used to hide drift from a check.
     """
+    if os.environ.get(DSH_SKIP_STARTUP_BANNER_ENV, "").strip().lower() in {"1", "true", "yes", "on"}:
+        return None
     try:
         result = _run_dsh_selfcheck(paths=paths)
     except (ConfigError, ValidationError) as exc:

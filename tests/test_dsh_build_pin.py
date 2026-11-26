@@ -33,6 +33,7 @@ _ENV_VARS = (
     "ATR_DSH_EXPECTED_BUILD",
     "ATR_DSH_CLI_PATH",
     "ATR_DSH_ALLOW_BUILD_DRIFT",
+    "ATR_DSH_SKIP_STARTUP_BANNER",
     "LOOP_DSH_TARGET_BUILD",
     "ATR_DSH_PROFILE",
     "DSH_PROFILE",
@@ -472,3 +473,17 @@ def test_standalone_script_selfcheck_expect_exits_zero() -> None:
     assert completed.returncode == 0, completed.stderr
     assert "dsh selfcheck (PM #5503)" in completed.stdout
     assert "expectation matches the pin" in completed.stdout
+
+
+def test_banner_opt_out_does_not_disable_explicit_checks(monkeypatch, capsys) -> None:
+    """The suite opt-out must not become a way to hide drift from a gate."""
+
+    monkeypatch.setenv(orchestrator.DSH_SKIP_STARTUP_BANNER_ENV, "1")
+    _patch_probe(monkeypatch, _build_info(version="0.2.2-rc.3"))
+
+    assert orchestrator._startup_dsh_gate(_args(cmd="run", worker_backend="dsh")) is None
+    assert capsys.readouterr().out == ""
+
+    # ... while the explicit entries still report and still fail.
+    assert orchestrator.cmd_dsh_selfcheck() == orchestrator.EXIT_DSH_BUILD_MISMATCH
+    assert orchestrator.DSH_VERSION_MISMATCH_MARKER in capsys.readouterr().err

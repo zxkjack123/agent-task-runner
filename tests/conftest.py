@@ -23,6 +23,23 @@ from loop_kit import orchestrator
 
 
 @pytest.fixture(autouse=True)
+def _suppress_dsh_startup_banner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the suite independent of the host's installed dsh build.
+
+    ``main()`` prints a dsh startup banner on every process start (PM #5503)
+    and hard-stops the dsh channel on build drift. Before that was wired,
+    ``main()`` never probed the host; afterwards a drifted machine (a normal
+    state — see ``docs/dsh-build-compatibility.md``) would make unrelated
+    assertions observe warnings they never asked for. This fixture opts the
+    suite out of the *banner* only: ``--dsh-selfcheck`` / ``check-dsh`` and the
+    dsh-channel refusal still behave as documented, and
+    ``tests/test_dsh_build_pin.py`` deletes this override to test the banner.
+    """
+
+    monkeypatch.setenv(orchestrator.DSH_SKIP_STARTUP_BANNER_ENV, "1")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_orchestrator_module_globals() -> None:
     original_root = orchestrator.ROOT
     original_stored_paths = orchestrator._stored_paths
