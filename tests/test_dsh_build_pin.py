@@ -487,3 +487,76 @@ def test_banner_opt_out_does_not_disable_explicit_checks(monkeypatch, capsys) ->
     # ... while the explicit entries still report and still fail.
     assert orchestrator.cmd_dsh_selfcheck() == orchestrator.EXIT_DSH_BUILD_MISMATCH
     assert orchestrator.DSH_VERSION_MISMATCH_MARKER in capsys.readouterr().err
+
+
+# ── AC literals: the card's grep checks, pinned as assertions ─────────
+# These are deliberately literal. The card accepts/rejects on the exact text
+# `dsh version mismatch` and on a `--expect` exit of 0, so a test that only
+# compares against `orchestrator.DSH_VERSION_MISMATCH_MARKER` would pass even
+# if the marker itself were reworded (a surviving mutation). Asserting the
+# literal is the point.
+
+
+def test_mismatch_marker_is_the_contract_literal() -> None:
+    assert orchestrator.DSH_VERSION_MISMATCH_MARKER == "dsh version mismatch"
+
+
+def test_dispatch_module_source_satisfies_the_card_greps() -> None:
+    source = (_REPO_ROOT / "src" / "loop_kit" / "dispatch.py").read_text(encoding="utf-8")
+    assert source.count("dsh") >= 3
+    assert source.count("version") >= 1
+    assert source.count("dsh version mismatch") >= 1
+
+
+def test_drift_warning_contains_the_contract_literal(monkeypatch, capsys) -> None:
+    _patch_probe(monkeypatch, _build_info(version="0.2.2-rc.3"))
+
+    orchestrator.cmd_dsh_selfcheck()
+
+    assert "dsh version mismatch" in capsys.readouterr().err
+
+
+def test_profile_drift_alone_is_a_mismatch(monkeypatch, capsys) -> None:
+    """Build can match while the profile does not; that is still drift."""
+
+    monkeypatch.setenv("ATR_DSH_PROFILE", "dsh-web-tui-something-else")
+    _patch_probe(monkeypatch, _build_info())
+
+    assert orchestrator.cmd_dsh_selfcheck() == orchestrator.EXIT_DSH_BUILD_MISMATCH
+
+    captured = capsys.readouterr()
+    assert "status:        MISMATCH" in captured.out
+    assert "dsh version mismatch" in captured.err
+    assert "dsh-web-tui-something-else" in captured.err
+
+    # The dsh channel is blocked on profile drift too, not just build drift.
+    assert orchestrator._startup_dsh_gate(_args(cmd="run", worker_backend="dsh")) == (
+        orchestrator.EXIT_DSH_BUILD_MISMATCH
+    )
+
+
+def test_probe_path_prefers_the_pin_over_path_lookup(monkeypatch, tmp_path: Path) -> None:
+    """The declared probe path must win over whatever `dsh` resolves to."""
+
+    pinned = tmp_path / "pinned-dsh"
+    pinned.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(orchestrator, "DEFAULT_DSH_PROBE_PATH", str(pinned))
+    monkeypatch.setattr(orchestrator.shutil, "which", lambda _name: "/somewhere/else/dsh")
+
+    assert orchestrator._resolve_dsh_probe_path() == (str(pinned), "pinned ATR_DSH_PROBE_PATH")
+
+
+def test_probe_path_env_override_wins_over_the_pin(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(orchestrator, "DEFAULT_DSH_PROBE_PATH", str(tmp_path / "pinned-dsh"))
+    monkeypatch.setenv("ATR_DSH_CLI_PATH", "/explicit/dsh")
+
+    assert orchestrator._resolve_dsh_probe_path() == ("/explicit/dsh", "env ATR_DSH_CLI_PATH")
+
+
+def test_probe_path_falls_back_to_path_then_reports_unresolved(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(orchestrator, "DEFAULT_DSH_PROBE_PATH", str(tmp_path / "absent-dsh"))
+    monkeypatch.setattr(orchestrator.shutil, "which", lambda _name: "/usr/local/bin/dsh")
+    assert orchestrator._resolve_dsh_probe_path() == ("/usr/local/bin/dsh", "PATH lookup")
+
+    monkeypatch.setattr(orchestrator.shutil, "which", lambda _name: None)
+    assert orchestrator._resolve_dsh_probe_path() == (None, "unresolved")
