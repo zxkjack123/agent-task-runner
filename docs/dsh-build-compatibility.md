@@ -16,6 +16,7 @@
 - 覆盖链（高→低）：`ATR_DSH_EXPECTED_BUILD` > `LOOP_DSH_TARGET_BUILD` > `.loop/config.{yaml,json}` 的 `dsh_target_build` > 常量。
 - 探针覆盖：`ATR_DSH_CLI_PATH` 指定其它可执行文件；未设置且 `/home/gw/bin/dsh` 不存在时回退 PATH 查找（CI / 其它主机）。
 - 紧急降级：`ATR_DSH_ALLOW_BUILD_DRIFT=1` 保留打印与告警，但不中止进程。仅用于「已知漂移且愿意承担」的临时场景，默认**不**设置。
+- 套件/嵌入开关：`ATR_DSH_SKIP_STARTUP_BANNER=1` 只关掉「进程启动 banner + 它的硬门」，不改 `--dsh-selfcheck` / `check-dsh` / dsh 通道拒绝的行为。`tests/conftest.py` 用它让套件不受本机 dsh 版本影响（否则漂移机器上任何 `main()` 断言都会变红）；`tests/test_dsh_build_pin.py` 反过来删掉它来测 banner，并有一条测试确认「关 banner 不能关掉显式检查」。
 - 版本比较是**精确匹配**（允许 `v` 前缀），不做前缀/子串模糊匹配：近似命中正是这个 pin 要防的静默漂移。写 `0.2.2-rc.2-local` 而实际是 `0.2.2-rc.2-local.fe53a98` 会判 MISMATCH，必须写全。
 
 ## 启动自检与退出码
