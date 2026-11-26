@@ -7237,14 +7237,37 @@ def _build_task_packet(task_card: TaskCard, round_num: int, paths: LoopPaths | N
                 target_files.append(rel_path)
                 seen_target_files.add(rel_path)
 
+    # 2026-11-26 实测 (T-5894): 一张卡把 7496 个文件当 target_files, 逐文件抽符号
+    # 得到 89591 条, 任务包 6.3 MB, 撞上 5 MB 上限让 worker 起不来
+    # (Error: task_packet.json exceeds maximum size). 符号表是提示不是清单,
+    # 所以加硬预算: 最多 400 个文件, 最多 1200 条符号.
+    # 标注只在真的截断时追加: 恰好够预算时不能说"其余省略" (谎报, 2026-11-26 review 指出).
+    _TARGET_FILE_BUDGET = 400
+    _SYMBOL_BUDGET = 1200
+    omitted_files = 0
+    if len(target_files) > _TARGET_FILE_BUDGET:
+        omitted_files = len(target_files) - _TARGET_FILE_BUDGET
+        target_files = target_files[:_TARGET_FILE_BUDGET]
+
     target_symbols: list[str] = []
+    symbols_omitted = False
     for filepath in target_files:
+        if symbols_omitted:
+            break
         index_text = _function_index(ROOT / filepath)
         if index_text and index_text != "- <none>" and index_text != "- <unavailable>":
             for line in index_text.splitlines():
                 stripped = line.strip()
-                if stripped:
-                    target_symbols.append(stripped)
+                if not stripped:
+                    continue
+                if len(target_symbols) >= _SYMBOL_BUDGET:
+                    symbols_omitted = True
+                    break
+                target_symbols.append(stripped)
+    if symbols_omitted:
+        target_symbols.append(f"- ...(符号预算 {_SYMBOL_BUDGET} 条已满, 其余省略)")
+    if omitted_files:
+        target_files = [*target_files, f"- ...(另有 {omitted_files} 个 in_scope 文件未展开)"]
 
     constraints = task_card.get("constraints", [])
     invariants: list[str] = [c for c in constraints if isinstance(c, str)]
