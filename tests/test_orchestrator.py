@@ -15487,11 +15487,59 @@ class TestConfigUnknownKeyWarning:
         assert loaded["max_rounds"] == 3
         assert not any("unknown" in w for w in warnings)
 
-    def test_known_config_keys_frozenset_includes_all_runconfig_fields(self) -> None:
+    def test_known_config_keys_has_no_extra_entries(self) -> None:
+        """双向校验: 既不许漏 RunConfig 字段, 也不许多收无关键.
+
+        2026-11-27 R14 扫描指出上一版只做 `<=` 包含 -- 把
+        `_KNOWN_CONFIG_KEYS` 换成全集时它照样绿, 等于查不出"多收".
+        这里把应收集合写成**字面量**(外部规格), 期望值不取自被测常量.
+        """
+        expected = frozenset(
+            {
+                "aggressive_parallelism",
+                "allow_dirty",
+                "artifact_timeout",
+                "auto_dispatch",
+                "backend_preference",
+                "clean_stale",
+                "context_token_budget",
+                "context_token_warn_pct",
+                "cwd",
+                "dispatch_backend",
+                "dispatch_retries",
+                "dispatch_retry_base_sec",
+                "dispatch_timeout",
+                "dsh_target_build",
+                "heartbeat_ttl",
+                "max_parallel_workers",
+                "max_rounds",
+                "max_session_rounds",
+                "outcome_file",
+                "require_heartbeat",
+                "reviewer_backend",
+                "session_timeout_sec",
+                "task_mode",
+                "task_path",
+                "timeout",
+                "verbose",
+                "worker_backend",
+                "worker_noop_as_error",
+                "worker_noop_evidence_gating",
+            }
+        )
+        assert expected == orchestrator._KNOWN_CONFIG_KEYS, (
+            f"多出: {sorted(orchestrator._KNOWN_CONFIG_KEYS - expected)}, "
+            f"缺少: {sorted(expected - orchestrator._KNOWN_CONFIG_KEYS)}"
+        )
+        # 补"漏字段"一面: RunConfig 加了字段而常量没跟上时, 上面的等值断言**抓不到**
+        # (两边集合都没变, 仍相等); 只有这一行能红 -- 2026-11-27 独立验收用对照实验证实
+        # (删掉本行 + 给 RunConfig 加字段 -> 1 passed 全绿). 期望侧仍是字面量, 不违反 22②.
         import dataclasses
 
         rc_fields = {f.name for f in dataclasses.fields(orchestrator.RunConfig)}
-        assert rc_fields <= orchestrator._KNOWN_CONFIG_KEYS
+        assert rc_fields <= expected, (
+            f"RunConfig 有字段未纳入 expected 字面量: {sorted(rc_fields - expected)}"
+        )
 
 
 class TestPatternDedupGuard:
