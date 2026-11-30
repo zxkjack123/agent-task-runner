@@ -1044,17 +1044,40 @@ def _enforce_artifact_identity(
     return cast(dict[str, object], payload)
 
 
+def _artifact_task_id(path: Path) -> str | None:
+    """Return the task_id stored in a run artifact, or None when unreadable.
+
+    Never raises, for the same reason as :func:`_artifact_run_id`: the caller
+    needs "I cannot tell whose artifact this is", not an exception.
+    """
+    payload = _artifact_payload(path)
+    if payload is None:
+        return None
+    task_id = payload.get("task_id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        return None
+    return task_id.strip()
+
+
+def _artifact_payload(path: Path) -> dict[str, object] | None:
+    """Load a run artifact as a dict, or None when unreadable/not a mapping."""
+    try:
+        payload = _load_json_with_limit(path, label=path.name)
+    except (ConfigError, json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return cast(dict[str, object], payload)
+
+
 def _artifact_run_id(path: Path) -> str | None:
     """Return the run_id stored in a run artifact, or None when unreadable.
 
     Never raises: unreadable/corrupt/oversized artifacts are treated as having
     no identifiable run_id so the caller can decide how to handle them.
     """
-    try:
-        payload = _load_json_with_limit(path, label=path.name)
-    except (ConfigError, json.JSONDecodeError, OSError):
-        return None
-    if not isinstance(payload, dict):
+    payload = _artifact_payload(path)
+    if payload is None:
         return None
     return _normalize_run_id(payload.get("run_id"))
 
@@ -1132,6 +1155,64 @@ def _fail_on_stale_run_artifacts(state: dict, *, paths: LoopPaths | None = None)
         + ". Clean them before starting a new run — run `loop run --reset`, "
         + "or delete the stale files and re-run."
     )
+
+
+def _partition_stale_run_artifacts(
+    state: dict, *, paths: LoopPaths | None = None
+) -> tuple[list[str], list[str]]:
+    """Split stale artifacts into (archivable, foreign).
+
+    An artifact is **archivable** when it belongs to the task this run is for:
+    it is the residue of an earlier attempt at the same work, and archiving it
+    lets the retry proceed (T-5487: an interrupted round left a summary behind
+    and every retry died with rc=3, so the run could never be resumed).
+
+    An artifact is **foreign** when it names a different task, or when its owner
+    cannot be determined at all — we must not silently archive somebody else's
+    evidence, and a directory we cannot attribute is a real error.
+    """
+    resolved = _resolve_paths(paths)
+    state_task_id = state.get("task_id")
+    own_task_id = state_task_id.strip() if isinstance(state_task_id, str) and state_task_id.strip() else None
+    archivable: list[str] = []
+    foreign: list[str] = []
+    for name, path, run_id in _stale_run_artifact_paths(state, paths=resolved):
+        artifact_task_id = _artifact_task_id(path)
+        if own_task_id is not None and artifact_task_id == own_task_id:
+            archivable.append(f"{name} (run_id={run_id!r})")
+        else:
+            foreign.append(f"{name} (run_id={run_id!r})")
+    return archivable, foreign
+
+
+def _reconcile_stale_run_artifacts(
+    state: dict, *, task_id_fallback: str | None = None, paths: LoopPaths | None = None
+) -> list[Path]:
+    """Archive this task's own stale artifacts, abort on anybody else's.
+
+    Replaces the old either/or dispatch that only archived on a fresh run and
+    hard-failed otherwise (T-5487 never finished that half).
+    """
+    resolved = _resolve_paths(paths)
+    effective_state = state
+    if (
+        _normalize_run_id(state.get("run_id")) is not None
+        and not state.get("task_id")
+        and isinstance(task_id_fallback, str)
+        and task_id_fallback.strip()
+    ):
+        effective_state = {**state, "task_id": task_id_fallback.strip()}
+    archivable, foreign = _partition_stale_run_artifacts(effective_state, paths=resolved)
+    if foreign:
+        raise ValidationError(
+            "stale run artifacts detected in loop dir: "
+            + ", ".join(foreign)
+            + ". Clean them before starting a new run — run `loop run --reset`, "
+            + "or delete the stale files and re-run."
+        )
+    if not archivable:
+        return []
+    return _archive_stale_run_artifacts(effective_state, paths=resolved)
 
 
 def _archive_bus_file(
@@ -13666,15 +13747,14 @@ def _run_single_round(
     _adapt_artifact_timeout_to_output_format(config, task_card)
 
     state = _load_state(paths=resolved_paths)
-    if _normalize_run_id(state.get("run_id")) is None:
-        archived = _archive_stale_run_artifacts(state, paths=resolved_paths)
-        if archived:
-            _log(
-                f"[run] archived {len(archived)} stale run artifact(s) from previous run: "
-                + ", ".join(path.name for path in archived)
-            )
-    else:
-        _fail_on_stale_run_artifacts(state, paths=resolved_paths)
+    archived = _reconcile_stale_run_artifacts(
+        state, task_id_fallback=task_id_from_card, paths=resolved_paths
+    )
+    if archived:
+        _log(
+            f"[run] archived {len(archived)} stale run artifact(s) from previous run: "
+            + ", ".join(path.name for path in archived)
+        )
     run_id = _ensure_state_run_id(state)
     if round_num == 1:
         if not isinstance(state.get("task_id"), str) or not cast(str, state.get("task_id")).strip():
