@@ -39,6 +39,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal, NoReturn, NotRequired, Required, TypedDict, cast
 
+from ._process_tree import (
+    DEFAULT_TERMINATE_GRACE_SEC,
+    DEFAULT_TERMINATE_TIMEOUT_SEC,
+    popen_tree_kwargs,
+    terminate_process_tree,
+)
+
 if os.name == "nt":
     import msvcrt
 else:
@@ -4293,6 +4300,40 @@ def _report_dispatch_result(
     )
 
 
+# PM #5485: hard bound between entering a terminal state (approved / failed /
+# interrupted / max-rounds) and having no live member of the dispatched CLI
+# family left. Mirrors DEFAULT_TERMINATE_TIMEOUT_SEC; asserted by
+# tests/test_process_tree_termination.py::test_terminate_process_tree_kills_three_generations.
+_TERMINAL_PROCESS_TREE_TIMEOUT_SEC = DEFAULT_TERMINATE_TIMEOUT_SEC
+# Historical bound for reaping the direct child once the family has been
+# signalled; the 5 s terminal budget belongs to the tree kill, not to this.
+_PROC_REAP_TIMEOUT_SEC = 2.0
+
+
+def _finalize_process_tree(
+    proc: subprocess.Popen[str] | None,
+    *,
+    context: str,
+    grace_sec: float = DEFAULT_TERMINATE_GRACE_SEC,
+    timeout_sec: float = _TERMINAL_PROCESS_TREE_TIMEOUT_SEC,
+) -> None:
+    """Reap a dispatched CLI family on a terminal path (PM #5485).
+
+    ``Popen.terminate()`` only signals the direct child; the codex/claude/
+    opencode CLIs leave grandchildren (shell wrappers, MCP shims, sub-agents)
+    behind, which is the #4479a shape. This walks the family (group + PPID
+    descendants), escalates to SIGKILL, then reaps the direct child so no
+    zombie is left in the caller's table.
+    """
+    if proc is None:
+        return
+    signalled = terminate_process_tree(proc, grace_sec=grace_sec, timeout_sec=timeout_sec)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError, AttributeError):
+        proc.wait(timeout=_PROC_REAP_TIMEOUT_SEC)
+    if len(signalled) > 1:
+        _log(f"Terminated process family ({len(signalled)} pids) for {context}")
+
+
 def _collect_streamed_process_output(
     proc: subprocess.Popen[str],
     *,
@@ -4377,7 +4418,9 @@ def _collect_streamed_process_output(
         if deadline is not None and time.monotonic() > deadline:
             timed_out = True
             _close_pipe(proc.stdin)
-            proc.terminate()
+            # PM #5485: the whole family, not just the direct child — a
+            # timed-out CLI leaves grandchildren holding both pipes.
+            terminate_process_tree(proc)
             break
         time.sleep(DISPATCH_STREAM_POLL_SEC)
 
@@ -4481,9 +4524,11 @@ def _terminate_subprocess_on_interrupt(proc: subprocess.Popen[str], *, context: 
     except OSError:
         is_running = False
 
+    # PM #5485: interrupting a dispatch must clear the CLI family too — a
+    # grandchild surviving Ctrl-C keeps the pipe (and the round) alive.
+    # Guarded by `is_running` so a reaped pid cannot be recycled underneath us.
     if is_running:
-        with contextlib.suppress(OSError):
-            proc.terminate()
+        terminate_process_tree(proc, grace_sec=DEFAULT_TERMINATE_GRACE_SEC)
     with contextlib.suppress(OSError):
         proc.wait()
     status = "terminated" if is_running else "already exited"
@@ -4914,6 +4959,9 @@ def _run_auto_dispatch(
                     stderr=subprocess.PIPE,
                     text=True,
                     encoding="utf-8",
+                    # PM #5485: dispatched CLI leads its own tree so the
+                    # terminal path can reap the whole family at once.
+                    **popen_tree_kwargs(),
                 )
                 try:
                     stdout, stderr, returncode, timed_out = _collect_streamed_process_output(
@@ -15231,9 +15279,10 @@ def _run_multi_round_via_subprocess(
         _interrupted_event.set()
         if current_proc is not None and current_proc.poll() is None:
             round_text = "unknown" if current_round is None else str(current_round)
-            _log(f"{interrupt_signal} received during round {round_text}; terminating subprocess")
-            with contextlib.suppress(OSError):
-                current_proc.terminate()
+            _log(f"{interrupt_signal} received during round {round_text}; terminating subprocess family")
+            # PM #5485: the round subprocess has its own family; SIGTERM alone
+            # leaves the codex/claude/opencode grandchildren behind.
+            _finalize_process_tree(current_proc, context=f"signal {interrupt_signal}")
 
     old_sigint = signal.signal(signal.SIGINT, _outer_interrupt_handler)
     old_sigterm = None
@@ -15301,10 +15350,7 @@ def _run_multi_round_via_subprocess(
             )
             _log(f"Launching single-round subprocess: {' '.join(cmd)}")
             if current_proc is not None and current_proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    current_proc.terminate()
-                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    current_proc.wait(timeout=2)
+                _finalize_process_tree(current_proc, context=f"stale round {round_num} subprocess")
                 current_proc = None
 
             proc: subprocess.Popen[str] | None = None
@@ -15324,10 +15370,7 @@ def _run_multi_round_via_subprocess(
                 )
             finally:
                 if proc is not None and proc.poll() is None:
-                    with contextlib.suppress(OSError):
-                        proc.terminate()
-                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                        proc.wait(timeout=2)
+                    _finalize_process_tree(proc, context=f"round {round_num} exit")
                 if current_proc is proc:
                     current_proc = None
 
@@ -15466,10 +15509,7 @@ def _run_multi_round_via_subprocess(
             return
     finally:
         if current_proc is not None and current_proc.poll() is None:
-            with contextlib.suppress(OSError):
-                current_proc.terminate()
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                current_proc.wait(timeout=2)
+            _finalize_process_tree(current_proc, context="outer loop finalization")
         signal.signal(signal.SIGINT, old_sigint)
         if hasattr(signal, "SIGTERM") and old_sigterm is not None:
             signal.signal(signal.SIGTERM, old_sigterm)
