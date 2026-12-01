@@ -26,6 +26,14 @@ classifiers = [
 loop = "loop_kit.cli:main"
 
 [project.optional-dependencies]
+# Optional real-runtime group for the dsh backend smoke test
+# (tests/test_dsh_backend.py::test_dsh_real_runtime_smoke). Deliberately NOT in
+# the main dependency set: the SDK pulls a platform runtime binary, so the
+# default environment must stay installable without it. Install with:
+#   uv pip install -e ".[dsh]"
+dsh = [
+    "deepseek-harness-sdk>=0.1",
+]
 dev = [
     "pytest>=7",
     "pytest-timeout>=2",
@@ -38,11 +46,18 @@ packages = ["src/loop_kit"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Keep ``python3 -m pytest tests/test_dsh_backend.py`` runnable from a plain
+# checkout without an editable install (the task's acceptance command), so the
+# real-runtime case can be judged without the uv wrapper (PM #5502).
+pythonpath = ["src"]
 markers = [
     "e2e: end-to-end smoke tests requiring opencode backend (isolated in tmp repo)",
     "integration: integration tests exercising the loop end-to-end in-process",
 ]
-addopts = ["-m", "not e2e"]
+# -v prints PASSED/SKIPPED per test; -rs prints the skip reasons in the summary.
+# Without both, a channel that silently died (real smoke skipped) still reads as
+# an all-green suite in CI logs (PM #5502).
+addopts = ["-v", "-rs", "-m", "not e2e"]
 
 [dependency-groups]
 dev = [

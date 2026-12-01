@@ -37,6 +37,14 @@ jobs:
       - name: Run tests with coverage
         run: uv run --group dev --with pytest-cov pytest -m "not e2e" --cov=src/loop_kit --cov-report=xml --junitxml=pytest-results.xml
 
+      # PM #5502: the dsh backend's real-runtime smoke reports SKIPPED when
+      # neither the SDK nor the dsh CLI is installed. Run the file explicitly
+      # with -rs so that skip reason lands in the log: a dead dsh channel must
+      # never read as a silent all-green suite. This step is never excluded and
+      # never marked continue-on-error.
+      - name: dsh backend real-runtime smoke (explicit)
+        run: uv run --group dev pytest tests/test_dsh_backend.py -rs
+
       - name: Run integration tests (if present)
         shell: bash
         run: |

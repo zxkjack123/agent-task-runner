@@ -1,13 +1,21 @@
 """Unit tests for the dsh SDK backend (PM #2665, T1.1).
 
-All tests inject a fake ``deepseek_harness`` module via sys.modules — zero real
-SDK imports, zero API calls. Lazy-import semantics (D3) are asserted by
-testing the ImportError path.
+The unit tests below inject a fake ``deepseek_harness`` module via sys.modules —
+zero real SDK imports, zero API calls. Lazy-import semantics (D3) are asserted
+by testing the ImportError path.
+
+One case is different on purpose: ``test_dsh_real_runtime_smoke`` (PM #5502)
+drives the real runtime — the real SDK when installed, otherwise the real
+``dsh headless`` one-shot CLI — and skips with a ``DSH-RUNTIME-MISSING`` reason
+when neither exists, so a dead channel can never look like a green pass.
 """
 
 from __future__ import annotations
 
 import os
+import shlex
+import shutil
+import subprocess
 import sys
 import types
 from dataclasses import dataclass
@@ -825,3 +833,85 @@ def test_dsh_fallback_model_global_transparent(monkeypatch: pytest.MonkeyPatch) 
     assert len(FakeHarness.instances) == 2
     assert FakeHarness.instances[0].kwargs["model"] == "deepseek-v4-custom"
     assert FakeHarness.instances[1].kwargs["model"] == "deepseek-v4-custom"
+
+
+# ── real runtime smoke (PM #5502) ─────────────────────────────────────────
+# Everything above fakes the SDK on purpose (fast, hermetic). This case is the
+# counterweight: it must reach a *real* runtime — the real SDK when installed,
+# otherwise the real ``dsh headless`` one-shot CLI — so that "the channel is
+# dead" can never again hide behind an all-green suite. When neither runtime
+# exists it skips with a ``DSH-RUNTIME-MISSING`` reason instead of passing.
+
+_DSH_SMOKE_PROMPT = "Reply with the single word: pong"
+_DSH_SMOKE_TIMEOUT_SEC = 40
+_DSH_RUNTIME_MISSING_TOKEN = "DSH-RUNTIME-MISSING"
+
+
+def _run_dsh_cli_smoke(argv: list[str], actual_cwd: Path) -> None:
+    """Run the real dsh CLI once; a red exit is a real failure, not a skip."""
+    try:
+        completed = subprocess.run(
+            argv,
+            cwd=str(actual_cwd),
+            capture_output=True,
+            text=True,
+            timeout=_DSH_SMOKE_TIMEOUT_SEC,
+            check=False,
+        )
+    except FileNotFoundError as exc:  # DSH_BACKEND_CMD pointing nowhere
+        pytest.fail(f"dsh real smoke could not start {argv!r}: {exc}")
+    assert completed.returncode == 0, (
+        f"dsh real smoke failed: argv={argv!r} rc={completed.returncode} "
+        f"stdout={completed.stdout[-400:]!r} stderr={completed.stderr[-400:]!r}"
+    )
+
+
+def test_dsh_real_runtime_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """REAL dsh run: real SDK first, real ``dsh headless`` subprocess second.
+
+    No fake harness and no monkeypatched success value is involved — the pass
+    condition is what the real runtime returned. ``DSH_BACKEND_CMD`` overrides
+    the CLI command and forces the subprocess path, which is the discriminative
+    switch: ``DSH_BACKEND_CMD=false python3 -m pytest tests/test_dsh_backend.py``
+    must turn this case red.
+    """
+    override = os.environ.get("DSH_BACKEND_CMD", "").strip()
+    reasons: list[str] = []
+
+    if not override:
+        sdk_installed = orchestrator._dsh_sdk_available()
+        if sdk_installed and not os.environ.get("DEEPSEEK_API_KEY"):
+            reasons.append("deepseek_harness is installed but DEEPSEEK_API_KEY is unset; an SDK turn cannot complete")
+        elif sdk_installed:
+            # Real in-process dispatch through the production run_fn: the real
+            # SDK, the real channel resolver, the real harness lifecycle. ROOT
+            # is redirected so the run's session/home dirs land in tmp_path.
+            monkeypatch.setattr(orchestrator, "ROOT", tmp_path)
+            monkeypatch.setattr(orchestrator, "_log", lambda _msg: None)
+            stdout, stderr, returncode, timed_out, _session_id = orchestrator._run_dsh_sdk_dispatch(
+                _DSH_SMOKE_PROMPT,
+                role="worker",
+                timeout_sec=_DSH_SMOKE_TIMEOUT_SEC,
+                resume_session_id=None,
+                summary_callback=None,
+                actual_cwd=tmp_path,
+            )
+            assert timed_out is False, f"dsh SDK smoke timed out after {_DSH_SMOKE_TIMEOUT_SEC}s"
+            assert returncode == 0, (
+                f"dsh SDK smoke failed: rc={returncode} "
+                f"stdout={stdout[-400:]!r} stderr={stderr[-400:]!r}"
+            )
+            return
+        else:
+            reasons.append('deepseek_harness not installed (install with: uv pip install -e ".[dsh]")')
+
+    if override:
+        argv = [*shlex.split(override), _DSH_SMOKE_PROMPT]
+    else:
+        dsh_exe = shutil.which("dsh")
+        if dsh_exe is None:
+            reasons.append("dsh executable not on PATH (expected `dsh headless <task>`)")
+            pytest.skip(f"{_DSH_RUNTIME_MISSING_TOKEN}: " + "; ".join(reasons))
+        argv = [dsh_exe, "headless", _DSH_SMOKE_PROMPT]
+
+    _run_dsh_cli_smoke(argv, tmp_path)
