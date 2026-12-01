@@ -1579,6 +1579,36 @@ def _execute_verification_check(verification: VerificationSpec) -> VerificationR
         }
 
 
+_VERIFICATION_MESSAGE_COMMAND_CHARS = 120
+_VERIFICATION_MESSAGE_OUTPUT_TAIL_CHARS = 500
+
+
+def _verification_failure_message(verification_result: VerificationResult) -> str:
+    """Render a diagnosable, bounded message for a FAILed verification check.
+
+    The message must name the gate (``verification``), carry the failing exit
+    code, and show enough of the command and output to tell the operator which
+    check broke -- without pasting a multi-kilobyte command or log into
+    ``state.json``, the round summary and the task card.
+    """
+    command = str(verification_result.get("command", "")).strip()
+    exit_code = verification_result.get("exit_code", -1)
+    if len(command) > _VERIFICATION_MESSAGE_COMMAND_CHARS:
+        shown_command = command[:_VERIFICATION_MESSAGE_COMMAND_CHARS] + "..."
+    else:
+        shown_command = command
+    message = f"verification command failed: `{shown_command}` (exit={exit_code})"
+    output = str(verification_result.get("output", ""))
+    if output.strip():
+        message += "\n  output (tail): " + output[-_VERIFICATION_MESSAGE_OUTPUT_TAIL_CHARS:]
+    return message
+
+
+def _verification_failed(verification_result: VerificationResult) -> bool:
+    """Whether an executed verification check must stop the round before review."""
+    return not verification_result.get("passed", False)
+
+
 # Windows note: msvcrt byte-range locks are MANDATORY — the locked bytes become
 # unreadable to every other handle, unlike POSIX flock which is purely advisory.
 # Lock byte 0 (inside EOF, so two processes genuinely conflict on it). The cost
@@ -14851,6 +14881,18 @@ def _run_single_round(
         verification_result = _execute_verification_check(cast(VerificationSpec, verification_raw))
         vstatus = "PASS" if verification_result["passed"] else "FAIL"
         print(f"  Verification: {vstatus} (exit={verification_result['exit_code']})")
+
+    # A card's verification command is its own acceptance gate: a FAIL must end
+    # the round here, before review_request is built and the reviewer is
+    # dispatched. Printing the status and carrying on handed failed rounds to
+    # review, so the gate was decorative.
+    if verification_result is not None and _verification_failed(verification_result):
+        _fail_single_round(
+            outcome="validation_failure",
+            message=_verification_failure_message(verification_result),
+            exit_code=EXIT_VALIDATION_ERROR,
+        )
+        return
 
     review_request: ReviewRequest = {
         "task_id": task_id,
