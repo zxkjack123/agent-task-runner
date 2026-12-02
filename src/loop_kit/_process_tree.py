@@ -262,6 +262,61 @@ def _sweep(seed_pids: set[int], sig: int) -> set[int]:
     return members
 
 
+def terminate_process_family(
+    pgid: int,
+    seed_pids: Iterable[int] = (),
+    *,
+    grace_sec: float = DEFAULT_TERMINATE_GRACE_SEC,
+    timeout_sec: float = DEFAULT_TERMINATE_TIMEOUT_SEC,
+) -> list[int]:
+    """Terminate a whole process *group* plus any extra seeds.
+
+    This is the terminal-path entry point when the group leader has already
+    been reaped: the leader's pid is gone, but ``killpg(leader_pid)`` still
+    reaches every survivor whose pgid is that pid — which is exactly the
+    pipe-holder shape (``grandchild may hold the pipe``). ``terminate_process_tree``
+    also sees the group, but only after walking ``/proc``; a bare pgid keeps
+    this path independent of the leader's liveness.
+
+    ``seed_pids`` may include already-dead pids (their group is still usable).
+    """
+    if os.name == "nt":  # pragma: no cover - Windows degraded path
+        return _terminate_windows(pgid, None)
+
+    seeds = {int(pid) for pid in seed_pids if isinstance(pid, int) and pid > _MIN_SIGNALLABLE_PID}
+    if pgid > _MIN_SIGNALLABLE_PID and pgid != os.getpgrp():
+        seeds.add(pgid)
+    if not seeds:
+        return []
+
+    timeout = max(float(timeout_sec), 0.0)
+    grace = max(min(float(grace_sec), timeout), 0.0)
+    deadline = time.monotonic() + timeout
+
+    members = _sweep(seeds, signal.SIGTERM)
+    signalled = set(members)
+    if pgid > _MIN_SIGNALLABLE_PID and pgid != os.getpgrp():
+        _signal_group(pgid, signal.SIGTERM)
+
+    grace_deadline = min(time.monotonic() + grace, deadline)
+    while time.monotonic() < grace_deadline:
+        if not any(_pid_alive(member) for member in signalled):
+            break
+        time.sleep(_POLL_INTERVAL_SEC)
+
+    while time.monotonic() < deadline:
+        survivors = [member for member in signalled if _pid_alive(member)]
+        group_live = pgid > _MIN_SIGNALLABLE_PID and pgid != os.getpgrp() and _group_is_live(pgid)
+        if not survivors and not group_live:
+            break
+        if pgid > _MIN_SIGNALLABLE_PID and pgid != os.getpgrp():
+            _signal_group(pgid, signal.SIGKILL)
+        signalled |= _sweep(seeds | signalled, signal.SIGKILL)
+        time.sleep(_POLL_INTERVAL_SEC)
+
+    return sorted(signalled)
+
+
 def terminate_process_tree(
     target: subprocess.Popen[object] | int | None,
     *,

@@ -39,10 +39,15 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal, NoReturn, NotRequired, Required, TypedDict, cast
 
+# T-4479: terminal-semantics helpers live in leaf modules so they can import
+# ``_process_tree`` without depending on this module (no circular import).
+from . import reconcile as _terminal_reconcile
+from . import reviewer as _reviewer_gate
 from ._process_tree import (
     DEFAULT_TERMINATE_GRACE_SEC,
     DEFAULT_TERMINATE_TIMEOUT_SEC,
     popen_tree_kwargs,
+    terminate_process_family,
     terminate_process_tree,
 )
 
@@ -4334,6 +4339,221 @@ def _finalize_process_tree(
         _log(f"Terminated process family ({len(signalled)} pids) for {context}")
 
 
+# T-4479 AC1: dispatched CLI families, keyed by role ("worker",
+# "worker_lane_<id>", "reviewer"). The value is the group-leader pid, which
+# remains a usable pgid after the leader itself has been reaped — that is the
+# only handle left when the round subprocess exits before its worker does.
+_ACTIVE_FAMILIES: dict[str, int] = {}
+
+
+def _register_active_family(role: str, pgid: object) -> None:
+    if isinstance(pgid, int) and pgid > 0:
+        _ACTIVE_FAMILIES[str(role)] = pgid
+
+
+def _unregister_active_family(role: str) -> None:
+    _ACTIVE_FAMILIES.pop(str(role), None)
+
+
+def _active_worker_families() -> dict[str, int]:
+    return {role: pgid for role, pgid in _ACTIVE_FAMILIES.items() if role.startswith("worker")}
+
+
+def _terminate_worker_subtree_on_terminal(
+    *,
+    context: str,
+    only_roles: Iterable[str] | None = None,
+    paths: LoopPaths | None = None,
+) -> list[int]:
+    """Terminate live worker families when the round reaches a terminal state.
+
+    T-4479 AC1, option A: the round's terminal state must mean *the worker is
+    gone*. The historical failure was subtler than a missing ``kill()`` — the
+    round subprocess exited rc=3 while the worker kept running, so the outer
+    loop's ``finally`` (which only acts while its direct child is alive) did
+    nothing. Terminating **by group id** works in that case; the leader is
+    reaped but its process group still holds the descendants.
+
+    Every call emits the literal ``worker_subtree_terminated`` anchor, including
+    the "nothing alive" case, so the terminal path is observable rather than
+    silent.
+    """
+    allowed = {str(role) for role in only_roles} if only_roles is not None else None
+    candidates = {
+        role: pgid for role, pgid in _active_worker_families().items() if allowed is None or role in allowed
+    }
+    if not candidates:
+        # Nothing registered is a *result*, not silence: the terminal path must
+        # be observable in the feed either way.
+        _feed_event(
+            "worker_subtree_terminated",
+            level="info",
+            data=_feed_data(
+                code="worker_subtree_terminated",
+                context=context,
+                pgid=None,
+                signalled_pids=[],
+                survivors=[],
+                note="no live worker family registered",
+            ),
+            paths=paths,
+        )
+        _log(f"worker_subtree_terminated: no live worker family ({context})")
+        return []
+    signalled: list[int] = []
+    for role, pgid in sorted(candidates.items()):
+        role_signalled = terminate_process_family(
+            pgid,
+            grace_sec=DEFAULT_TERMINATE_GRACE_SEC,
+            timeout_sec=_TERMINAL_PROCESS_TREE_TIMEOUT_SEC,
+        )
+        _unregister_active_family(role)
+        signalled.extend(role_signalled)
+        _feed_event(
+            "worker_subtree_terminated",
+            level="warning" if role_signalled else "info",
+            data=_feed_data(
+                role=role,
+                code="worker_subtree_terminated",
+                context=context,
+                pgid=pgid,
+                signalled_pids=sorted(set(role_signalled)),
+                survivors=[],
+            ),
+            paths=paths,
+        )
+        _log(
+            f"worker_subtree_terminated: role={role} pgid={pgid} "
+            f"signalled={len(set(role_signalled))} pids ({context})"
+        )
+    return sorted(set(signalled))
+
+
+def _emit_reviewer_must_run_alert(
+    *,
+    task_id: str,
+    round_num: int,
+    reason: str,
+    head_sha: object = "",
+    files_changed: object = None,
+    paths: LoopPaths | None = None,
+) -> dict[str, object]:
+    """Emit the literal ``reviewer_must_run`` alert (T-4479 AC2).
+
+    Returns the payload so callers/tests can assert on it without re-reading
+    the feed. Alert level is ``error``: an unreviewed autonomous commit is a
+    process failure even when the underlying change turns out to be correct.
+    """
+    payload = _reviewer_gate.build_reviewer_must_run_alert(
+        task_id=task_id,
+        round_num=round_num,
+        reason=reason,
+        head_sha=head_sha,
+        files_changed=files_changed,
+    )
+    _feed_event(
+        _reviewer_gate.ALERT_REVIEWER_MUST_RUN,
+        level="error",
+        data=_feed_data(**payload),
+        paths=paths,
+    )
+    _log(
+        f"{_reviewer_gate.ALERT_REVIEWER_MUST_RUN}: round={round_num} "
+        f"head_sha={payload['head_sha']!r} reason={reason}",
+        paths=paths,
+    )
+    return payload
+
+
+def _read_pm_state_for_reconcile(repo_root: Path) -> tuple[str | None, int | None, str | None]:
+    """Best-effort PM-side view for reconciliation (T-4479 AC3).
+
+    Loop Kit does not write PM; the bridge does. There is no stable API to call
+    from here, so this reads an *operator-provided* snapshot if one exists:
+    ``<repo_root>/.loop/pm_state.json`` (``{"task_id", "status", "progress"}``).
+    Missing/unreadable file -> ``(None, None, None)``, and the reconciler skips
+    the PM leg. This keeps the test surface a fake file instead of a real PM
+    dependency.
+    """
+    snapshot = repo_root / ".loop" / "pm_state.json"
+    data = _read_json_if_exists(snapshot)
+    if not isinstance(data, dict):
+        return None, None, None
+    status = data.get("status")
+    progress = data.get("progress")
+    task_id = data.get("task_id")
+    return (
+        str(status) if status is not None else None,
+        progress if isinstance(progress, int) else None,
+        str(task_id) if task_id is not None else None,
+    )
+
+
+def _workspace_head_sha(repo_root: Path) -> str:
+    try:
+        return _git_at(repo_root, "rev-parse", "HEAD").strip()
+    except (RuntimeError, OSError):
+        return ""
+
+
+def _reconcile_terminal_round(
+    *,
+    task_id: str,
+    round_num: int,
+    outcome: str,
+    exit_code: int | None,
+    base_sha: str,
+    head_sha: str,
+    work: dict | None,
+    paths: LoopPaths,
+) -> dict[str, object]:
+    """Run post-terminal reconciliation and emit ``reconcile_mismatch`` (AC3).
+
+    Always emits one ``reconcile_terminal`` event (the observation), and a
+    second ``reconcile_mismatch`` error-level event when the views disagree.
+    Never raises: reconciliation must not mask the terminal outcome.
+    """
+    repo_root = paths.root
+    workspace_head = _workspace_head_sha(repo_root)
+    pm_status, pm_progress, pm_task_id = _read_pm_state_for_reconcile(repo_root)
+    files_changed = work.get("files_changed", []) if isinstance(work, dict) else []
+    round_head = head_sha
+    if isinstance(work, dict):
+        round_head = str(work.get("head_sha") or head_sha)
+    result = _terminal_reconcile.reconcile_terminal(
+        task_id=task_id,
+        round_num=round_num,
+        outcome=outcome,
+        exit_code=exit_code,
+        round_head_sha=round_head,
+        base_sha=base_sha,
+        files_changed=files_changed,
+        workspace_head_sha=workspace_head,
+        pm_status=pm_status,
+        pm_progress=pm_progress,
+        expected_task_id=pm_task_id,
+    )
+    _feed_event(
+        "reconcile_terminal",
+        level="info",
+        data=_feed_data(**result),
+        paths=paths,
+    )
+    if result.get("mismatched"):
+        _feed_event(
+            _terminal_reconcile.ALERT_RECONCILE_MISMATCH,
+            level="error",
+            data=_feed_data(**result),
+            paths=paths,
+        )
+        _log(
+            f"{_terminal_reconcile.ALERT_RECONCILE_MISMATCH}: round={round_num} "
+            f"mismatches={','.join(cast(list[str], result['mismatches']))}",
+            paths=paths,
+        )
+    return result
+
+
 def _collect_streamed_process_output(
     proc: subprocess.Popen[str],
     *,
@@ -4963,6 +5183,12 @@ def _run_auto_dispatch(
                     # terminal path can reap the whole family at once.
                     **popen_tree_kwargs(),
                 )
+                # T-4479: remember the family so a later terminal transition can
+                # reap it even after this Popen has been reaped. ``proc.pid`` is
+                # the session/group leader id (popen_tree_kwargs), which stays
+                # usable as a pgid after the leader itself is gone. Fake process
+                # doubles in tests have no pid -> no registration (no-op).
+                _register_active_family(role, getattr(proc, "pid", None))
                 try:
                     stdout, stderr, returncode, timed_out = _collect_streamed_process_output(
                         proc,
@@ -5002,6 +5228,11 @@ def _run_auto_dispatch(
                         paths=paths,
                     )
                     raise
+                finally:
+                    # T-4479: the family is only "active" while an attempt is
+                    # in flight. The terminal reaper reads this registry, so a
+                    # completed attempt must not leave a stale pgid behind.
+                    _unregister_active_family(role)
             # PM #3371: cost/token runtime fields for in-process (dsh)
             # dispatch only — subprocess backends pass None (zero change).
             report_runtime_fields: dict[str, object] | None = None
@@ -13916,8 +14147,29 @@ def _run_single_round(
         *,
         cleanup_lane_worktrees: bool = True,
     ) -> None:
+        # T-4479 AC1: a terminal failure must mean no live worker family. This
+        # single chokepoint covers every `_fail_single_round` path; the round
+        # subprocess may have already exited, so the family is reaped by pgid.
+        _terminate_worker_subtree_on_terminal(
+            context=f"single_round_failed round={round_num} outcome={outcome}",
+            paths=resolved_paths,
+        )
         if cleanup_lane_worktrees:
             _cleanup_lane_worktrees()
+        # T-4479 AC3: compare the terminal outcome against the workspace/PM view
+        # before the process exits. Runs after the worker family is gone so the
+        # workspace head it reads is stable, and before archiving — a mismatch
+        # in the archived state must not be able to swallow the alert.
+        _reconcile_terminal_round(
+            task_id=str(state.get("task_id") or ""),
+            round_num=round_num,
+            outcome=outcome,
+            exit_code=exit_code,
+            base_sha=str(state.get("base_sha") or ""),
+            head_sha=str(state.get("head_sha") or ""),
+            work=_read_json_if_exists(resolved_paths.work_report),
+            paths=resolved_paths,
+        )
         _archive_single_round_state()
         _fail_with_state(
             state,
@@ -14753,6 +15005,11 @@ def _run_single_round(
             else:
                 _log("Worker timed out. Aborting.")
                 print("\n  Worker did not respond in time. Check .loop/logs/ for details.")
+            # T-4479 AC1: the dispatch returned "no artifact", not "no process".
+            _terminate_worker_subtree_on_terminal(
+                context=f"worker_timeout round={round_num}",
+                paths=resolved_paths,
+            )
             _apply_state_transition(
                 state,
                 trigger=STATE_TRIGGER_WORKER_TIMEOUT,
@@ -14806,6 +15063,20 @@ def _run_single_round(
     head_ref = str(work["head_sha"]).strip()
     head_sha = head_ref
     if resolve_git_refs:
+        # T-4479 AC2: a worker that reports "<pending-commit>" has not committed
+        # yet. Resolving it throws, the round ends as validation_failure, and the
+        # still-live worker used to commit minutes later — landing unreviewed.
+        # Alert first (literal `reviewer_must_run`), then fail closed.
+        pending_reason = _reviewer_gate.unresolved_head_reason(head_ref)
+        if pending_reason is not None:
+            _emit_reviewer_must_run_alert(
+                task_id=task_id,
+                round_num=round_num,
+                reason=pending_reason,
+                head_sha=head_ref,
+                files_changed=work.get("files_changed", []),
+                paths=resolved_paths,
+            )
         try:
             resolved_base_sha = _resolve_commit_oid(base_sha)
         except (RuntimeError, ValidationError) as e:
@@ -14821,9 +15092,21 @@ def _run_single_round(
         try:
             head_sha = _resolve_commit_oid(head_ref)
         except (RuntimeError, ValidationError) as e:
+            if pending_reason is None:
+                _emit_reviewer_must_run_alert(
+                    task_id=task_id,
+                    round_num=round_num,
+                    reason=f"worker head_sha {head_ref!r} does not resolve to a commit: {e}",
+                    head_sha=head_ref,
+                    files_changed=work.get("files_changed", []),
+                    paths=resolved_paths,
+                )
             _fail_single_round(
                 outcome="validation_failure",
-                message=f"Failed to resolve worker head ref to immutable commit (head_sha={head_ref!r}): {e}",
+                message=(
+                    f"{_reviewer_gate.ALERT_REVIEWER_MUST_RUN}: failed to resolve worker head ref "
+                    f"to immutable commit (head_sha={head_ref!r}): {e}"
+                ),
                 exit_code=EXIT_VALIDATION_ERROR,
             )
             return
