@@ -1,0 +1,376 @@
+# ATR 派件规范
+
+## 0 适用范围与版本
+
+派件是 PM 任务经队列、确定性 preflight、ATR worker/reviewer 与验收命令，最终由 bridge 回写 PM 的全过程。
+本文为内部接口规范，版本 **v1.0**，基准日期 **2026-12-03**。供 PM 历史卡改造、DSH 新任务登记及 ATR 接单交接使用。
+本文不改变代码、不授权发送消息、修改生产库或启动任务。
+判据优先级：**代码实现 > 本文档 > README**。文档与代码冲突时以代码为准，并须同步修文档。
+
+### 证据索引与规范层级
+
+以下简称均为带行号引用的文件身份。表内 `D:476` 表示 D 文件第 476 行，不是估算位置。
+
+| 简称 | 权威文件 |
+|---|---|
+| D | [auto_task_dispatcher.py](/home/gw/opt/project_management/scripts/auto_task_dispatcher.py)，确定性派发门与 workspace 解析 |
+| B | [bridge.py](/home/gw/opt/project_management/src/auto_task/bridge.py)，入队、建卡提示、契约与结果回写 |
+| V | [试点立项卡](/home/gw/opt/agent-task-runner/.dsh/value-cards/atr-trial-verdict-20261130.md)，本规范取证固定区间为 527–776（共 250 行），不随该卡后续追加而移动 |
+| X | [ATR↔DSH 边界](/home/gw/opt/agent-task-runner/docs/atr-dsh-boundary.md)，七项归属表与不变式 |
+| R | [README](/home/gw/opt/agent-task-runner/README.md)，较低优先级示例与说明 |
+| W | [pm_write_tools.py](/home/gw/opt/project_management/src/feishu_tools/pm_write_tools.py)，另一条入队调用路径 |
+
+- **硬门**：第 1 节的代码判定。未通过时拒绝、停放或延期，不等于 worker 已失败。
+- **卡作者约束**：第 2 节来自 B:181–238 的建卡提示。并非每条都有确定性解析器，不得声称已全量机检。
+- **提案**：接单登记与长期归档等尚未实现的协议显式标“未实现提案”。不得据此推断当前状态。
+- 数值自检：30 的单位为 Python 字符数，1500 的单位为 glob 命中数，300 的单位为秒。分别为 10¹、10³、10² 量级，不是字节/文件大小/分钟（B:3508–3509。D:555–572。B:225）。
+
+## 1 闸门表（规范核心）
+
+下表共 12 门。G1–G12 是本文索引，不替换源码 R1/R3/R4/R5/R6。
+没有找到对应真实失败卡的门写“未核实”，不能为填表挪用别的事故。
+拒因列区分错误文本、日志、静默 False 和排队状态。
+
+| 门 ID | 判据（可判定的一句话） | 权威实现（文件:行号） | 拒因文本前缀 | 真实反例卡号 | 一步修法 |
+|---|---|---|---|---|---|
+| G1 入队资格 | tags 含 auto/autonomous 且无 blocked/auto-agent/email/wechat。assignee 为空或为张小康/gw/zxkjack123。notes.strip() 长度≥30。status 为 todo/doing，五项同时成立 | B:3481–3514、3574–3585 | should_enqueue_task 返回 False，无统一拒因串 | 未核实资格拒绝的单卡 | 在 PM 校正资格。不可用删排除标签伪装需外发任务 |
+| G2 卡契约 | 卡是对象，task_id/goal 为非空字符串。in_scope 若非 null 必须是字符串列表，非空条目须路径形态、无换行且≤512字符 | B:403、415–478、3537–3546 | enqueue_task: refusing T-… — task card contract violation | T-2115（B:3533） | 将行为句移到 constraints，保留真实路径/glob |
+| G3 workspace 声明（R1） | notes 含跨仓库/cross-repo 或项目外路径时，tasks.workspace 非空或 notes 有 workspace 指令 | D:47–93、463–500 | preflight: 跨仓库任务缺少 workspace: 指令 | T-5347/T-5871，T-5485 为该修复试点背景（D:491–494） | 填任务实际仓根的绝对路径到 tasks.workspace |
+| G4 卡生成失败（R3） | constraints 不含“卡生成失败”或“fallback 卡未从 notes 解析” | D:502–508 | preflight: 卡生成失败（fallback/无 AC） | T-5477（D:502–503） | 根据真实任务重写 AC 并重新建卡，而非仅删告警 |
+| G5 scope 非空（R3） | 已加载卡的 in_scope 为真值，至少有一个实际改动目标 | D:504–510 | preflight: in_scope 为空 | T-5477 为 R3 背景，未证实单独触发空 scope | 列明产出与实现/测试文件 |
+| G6 AC 路径（R4） | 正则提取到的 AC 路径均被 _scope_covers 判覆盖 | D:545–551、590–688 | preflight: AC 引用的路径不在 in_scope 内 → | T-5347（V:558、658） | 将确需修改/核验的路径补入 scope 或删除无关 AC |
+| G7 测试/替代核验（R5） | 有代码改动目标时，scope 含测试，或 constraints 含“不得新建测试”/“不要新建测试”，或 constraints 中存在合格替代核验 | D:191–319、331–379、438–460、515–533，拒因 D:447 | preflight: 代码改动类任务的 in_scope 未包含 tests/ | T-5503、T-5915（D:513–530、289） | 补对应 tests 路径。仅确有理由时用禁令或仓内已存在的核验命令 |
+| G8 glob 体积（R6） | 含 * 的每条模式在 PM_DISPATCH_ROOT（默认 PM 仓）展开命中数≤1500。代码不只检查 ** | 门本体 D:535–543。预算实现 D:555–573 | preflight: in_scope 含递归 glob（ | T-5894（D:535–536） | 收窄为实际文件。在任务仓另行核对体积，不依赖错误仓根豁免 |
+| G9 workspace 可解析 | 按 tasks.workspace→notes 指令→项目 git location 找到目录且有 .git，否则不派 | D:911–964、719–725 | PRECONDITION-FAILED（具体正文见 B:2749–2787） | 未核实独立单卡。跨仓误落点背景 D:480–483 | 修正仓根及项目归属，不能回落当前 cwd |
+| G10 workspace 互斥 | 规范化 workspace 与其他 running 行不相同。未知 running workspace 保守视为占用 | D:971–1033、727–740 | blocked_workspace= | T-5871 被 T-5356/后续 T-5347 挡住（V:559、673） | 等占用结束，保持 queued。不另开第二派发器 |
+| G11 并发上限 | run_count(conn)<ATR_MAX_CONCURRENT 才选下一卡，环境变量默认值为1 | B:117。D:713–717 | 无拒因，当前 tick 不选卡 | 未核实超限单卡。T-5356 的外部并发误归因不是此门失效 | 等槽位。不得把提高上限当作同仓并行许可 |
+| G12 task_id 单飞 | 同 task_id 已有 queued/running/blocked_deps 行则不再入队 | B:3548–3570 | enqueue_task: T-… 已有活跃队列行 | #5511 实现背景，未核实重复运行卡号 | 复用/排查已有队列行，不通过新 UUID 重投 |
+
+### 每道门治的是什么病
+
+- **G1**：隔离无授权信号、渠道同步、他人承担与信息不足任务。尚无已核实的具体拒绝卡，不能借 T-5503 充数（B:3494–3514）。
+- **G2**：T-2115 曾因契约错误走 ConfigError→孤儿→重试→failed。现在入队即 fail-closed（B:3524–3546）。
+- **G3**：T-5347/T-5871 的结构化 workspace 已填却被旧门误拒。现认该列，不能照旧只补 notes（D:491–498）。
+- **G4**：T-5477 fallback 卡带人工补 AC 告警仍跑三轮、零产出。挡在 worker 前（D:502–508）。
+- **G5**：防止无范围可判的空卡派发。T-5477 只能用作同族背景，不能断言其空 scope（D:502–510）。
+- **G6**：T-5347 要求 scripts/validate.py 而 scope 没覆盖，直接拒派比 worker 写完再判越界便宜（V:558。D:545–551）。
+- **G7**：T-5503 改实现后新增测试越界，白跑两轮。T-5915 则提示必须说明核验命令为何不合格（D:513–530、289）。
+- **G8**：T-5894 递归展开撑爆任务包 5MB，worker 尚未启动便失败（D:535–559。5MB 为源码事故描述，非本次测量）。
+- **G9**：挡住无任务仓根时把工作丢进共享 cwd 的误归因。独立卡号缺证据（D:922–924）。
+- **G10**：T-5871 在 T-5347 后运行是正常串行，不是自动系统卡死（V:673）。
+- **G11**：限制 ATR 槽位，不隔离其他 agent。T-5356 被外部提交污染的病仍需归因机制处理（V:619–637）。
+- **G12**：随机 task_uuid 不能当幂等键。同卡单飞按 task_id 判定（B:3548–3559）。
+
+### 判定顺序与边界
+
+preflight 实际顺序为 G3→G4→G5→G7→G8→G6，并非 R 数字顺序。第一次返回的拒因不是全部问题（D:476–552）。
+G2 不要求 AC 存在、不检查 AC 四槽，也允许空白 scope 条目。G5 只是列表真值检查，`[""]` 不等于真实可派（B:447–478。D:509）。
+G6 只识别 D:590 的相对多段路径与有限扩展名，不是全文件类型解析器。无匹配不等于 AC 无越界风险。
+G7 的替代核验只扫描 constraints，不读取 verification。只填 verification 不能换取 R5 豁免（D:291–319）。
+G7 的目标存在校验拒绝绝对路径、`~`、任何 `..` 段，要求仓根绝对且目标 exists。不验证行为正确、可执行性或文件类型（D:331–358）。
+G8 对所有含 `*` 的模式计数，1500 恰好放行、1501 拒绝。命中目录也计数，且未按任务 workspace 展开（D:564–572）。
+
+## 2 卡的字段规范
+
+以下示例中的文件名是写法示例，不证明目标仓存在这些文件。登记者须先列目标仓文件再替换。
+PM 元数据（tags/status/assignee/notes/workspace/dependencies）与 task_card 字段是两个层次。不可把 YAML 示例直接当 PM API 参数。
+
+### task_id 与 goal
+
+- 合格：`task_id: T-5347`。goal 为“在 dsh-pack 落地技能两层投影并补对应测试”，目标与产出唯一。
+- 错误：goal 为空，或只写“处理 Issue”。前者违反 G2。后者虽可能过 G2，但无法推出 AC（B:458–463、230。V:724）。
+- task_id 由 PM 任务编号形成，不自编另一个已有编号。随机后缀属于队列 task_uuid（B:229、3558）。
+
+### in_scope
+
+- 合格：`["src/foo.py", "tests/test_foo.py"]`，改动、测试与依赖的机械后果全部覆盖（B:184–188、210–213）。
+- 错误：`["完善 src/foo.py 并保证质量"]`。行为句不是路径清单，违反卡作者契约，部分句子仍可能漏过 G2 的宽松检查。
+- 错误：凭项目名补出 `src/agent_task_runner/loop_kit/*`。T-4479 实际路径是 `src/loop_kit/`（V:556、562）。
+- 新建路径必须完整且父目录在仓库视野中。找不到目标时不得猜前缀（B:181–188）。
+- 含依赖清单须含对应锁文件。写完整机械后果，而非靠执行侧例外救卡（B:213。G6/G7）。
+
+### out_of_scope
+
+- 合格：`["不修改 UI", "不做部署或对外发送"]`，与 goal 无冲突（B:232）。
+- 错误：把同一必要测试同时列 in_scope 与 out_of_scope。卡本身矛盾，不能靠门通过证明可执行。
+- 原因：G6/G7 要求的实际改动不能被另一字段禁止。此冲突尚无 G2 硬门覆盖（B:447–478）。
+
+### acceptance_criteria
+
+- 每条 AC 写四槽：①唯一目标路径。②确切字面锚（至少6字符，引号/反引号或 token 列表）。③机检关系。④整数阈值（B:204）。
+- 原提示同时允许下述五种形态。“存在且非空”和“命令 exit 0”不能硬凑成字面锚检索，此为提示词内部张力，不伪称统一解析器已实现（B:204–207）。
+- 形态一：`grep -c "literal_anchor" docs/result.md >= 1`，正向计数。
+- 形态二：`grep -c "obsolete_anchor" docs/result.md == 0`，禁止残留。
+- 形态三：`docs/result.md 存在且非空`，只作辅助。
+- 形态四：`python3 -m pytest tests/test_foo.py -q 退出码为 0`，执行语义。中文解释不进入 command 字段。
+- 形态五：`docs/result.md 中 验收结果 下含 "literal_anchor"`，标题与内容锚都写出。
+- 上述五种为 AC 描述语法，不是五条可直接交给 shell 的命令。特别是 `>=`/`==` 不能照抄进 verification（B:205、221）。
+- 每卡至少1条端到端：整脚本/整产物跑通或结构化全等。符号存在性最多占总数的一半（B:207）。
+- 人工条目格式：`[人工判据] 判什么。判者：评审者角色。通过条件：可复述的一句话`。
+- 人工条目不计完成判据，数量不得超过 AC 总数1/3。用整数比较 `3×人工条数≤总条数`，避免取整歧义（B:206）。
+- 合格：T-5347 用 `python3 -m pytest tests/test_skill_layers.py -q` 整体核验。实测33 passed（V:662–665）。
+- 错误：“完整、合理、正确”“测试通过”或全卡仅 grep 符号。无路径/锚/阈值且不能证明行为（B:204–207）。
+- 原因：G6 约束路径覆盖。AC 四槽、比例与端到端要求属于建卡约束，G2 目前不检查这些字段（B:447–478）。
+
+### constraints
+
+- 合格：`["不得新建测试", "python3 scripts/check_foo.py --check"]`，仅在确实禁止新测且脚本已经存在时使用（D:527、291–305）。
+- 更常规合格写法：允许新增 scope 内的测试。声明不 push、不安装依赖、不写库。验收只跑本卡目标（B:210–225）。
+- 错误：“需要完善测试”却不给测试 scope。“不要运行 python3 scripts/check_foo.py --check”不能作为豁免。
+- 原因：前者违反 G7，后者触发 no_run_marker（D:294–297）。禁令不是执行证据。
+- 同一份替代命令可出现在 constraints 与 verification：前者供 R5 扫描，后者供下游执行。不得只填后者就宣称 R5 通过（D:291。B:218–219）。
+
+### output_files
+
+- 合格：明确产出的仓内文件路径数组，例如 `["src/foo.py", "tests/test_foo.py"]`（B:235）。
+- 错误：写“代码和报告”或列出 scope 外的新文件。无法定位产物，且 worker 写出后可能越界。
+- 原因：产物路径应与 G5/G6 的范围一致。G2 不校验 output_files，须人工核对，不得虚报门已覆盖（B:447–478）。
+
+### output_format
+
+- 本文模板固定采用 B:236 的六值：`code`、`doc`、`report`、`slides`、`analysis`、`summary`。
+- 合格：代码/脚本/配置选 code。文档选 doc。报告选 report。演示选 slides。分析选 analysis。汇总选 summary。
+- 错误：自行造 `other`。路由语义不清。六值来源是提示输出 schema，不是 G2 枚举校验（B:236、447–478）。
+- **源码冲突**：B:192 另列 script，B:60 也识别 script。因此不能声称“代码只支持六值”。本规范保守用六值，script 兼容事实保留为缺口。
+
+### verification
+
+- 合格：`{"command":"python3 -m pytest tests/test_foo.py -q","expected_output":"","timeout_sec":300}`，测试须由任务明确定义且路径在 scope。
+- 合格：无法由 goal/scope 推出可信命令时填 `null`。不是空字符串，也不是猜一个脚本名（B:218–225）。
+- 合格替代核验：已存在的 `python3 scripts/check_foo.py --check`，同时写入 constraints。目标必须是本仓相对路径（G7）。
+- 错误：`python3 /other/repo/check_foo.py --check`、`python3 ~/opt/foo/check_foo.py --check`、含 `../` 的目标。R5 不认（D:343–358）。
+- 错误：`rm -rf build && pip install -e . && pytest`。有副作用、全量运行且非单命令（B:221–224）。
+- expected_output 只填已知确定锚，否则 `""`。timeout_sec 为整数秒，模板默认300，不是整个任务总预算（B:225）。
+- `py_compile` 在 B:223 被列为 verification 示例，但 B:214 明确不算行为核验。它不得独立满足代码任务的验收充分性。
+- `null` 合法不等于可派：有代码改动且无 tests/禁令/合格 constraints 核验仍会被 G7 拒绝。
+
+### context_files
+
+- 合格：从 notes 推得的必读参考路径列表，最多10项（B:238）。只读资料不是默认改动授权。
+- 错误：把目标仓外的绝对参考路径当作一定可访问，或把参考目录全部塞入 scope。
+- 原因：dispatch_atr 会相对化 context_files。绝对路径默认白名单为空的说明见 B:1571–1584，仍须核对真实任务仓与权限。
+- G3/G9 确定工作根，G5/G6 确定改动根。二者不可由 context_files 替代。
+
+## 3 适派与不适派
+
+### 适派类型
+
+| 类型 | 接单前提 | 已有证据/边界 |
+|---|---|---|
+| 窄代码修复 | 路径真实、行为判据清楚、测试入 scope | T-6167 的 LIKE 下划线修复，V:710–721 |
+| 配置兼容/测试补齐 | 明确配置项、依赖已完成、核验脚本存在 | T-5871 仅剩测试覆盖，V:681–686 |
+| 有限文件重构 | 机械后果与测试一起覆盖 | T-5347 投影任务，V:658–665 |
+| 文档定点改写 | 输入齐全、产出路径确定、可核对结构与锚 | B:193–197 提供相应格式。不代表所有文档质量可机判 |
+| 只读分析汇总 | 数据已在可访问范围、无外部动作、结论可追溯 | B:196–197。需人工判断价值，不以文件存在代替正确 |
+
+### 不应直接派为自动执行卡
+
+| 类型 | 处置 | 理由性质 |
+|---|---|---|
+| 仅“处理 Issue”、目标未定 | 先澄清需求再建卡 | V:724 的历史候选不能执行。卡作者质量约束 |
+| 多仓改动揉成一张 | 按仓拆子任务与依赖 | G3/G9 每次解析单工作根，G10 以该根互斥 |
+| 需交互 GUI、未备 GPU 环境 | 先做环境/资源确认，由合适执行者承接 | 本规范接单策略。不是已验证的 ATR 硬禁令 |
+| push、对外发送、生产库写入 | 与可逆本地实现拆开，单独授权与验收 | verification 明禁副作用，B:222。不等于 worker 全局权限证明 |
+| 价值/方法尚不确定的研究 | 先形成探索任务与停止条件，再派确定产物 | 接单策略，避免把开放问题伪装成固定验收 |
+| 只能人工判断且无机器判据 | 暂不自动完成，交人工审阅 | B:206 的人工条目不能计完成判据 |
+
+### 粒度与数值边界
+
+B:231–233 建卡提示建议 in_scope 3–7项、AC 3–7条，out_of_scope 2–5条。这些是**生成指导**，不是实测可承受文件数。
+G8 的1500个 glob 命中是拒绝阈值，不是推荐卡尺寸。G11 默认1个槽位是并发设置，不是项目容量。
+推荐最小独立单元为“一个可复述目标＋一组可独立运行的验收＋明确仓根”。无需为凑3项 scope 把无关文件加进来。
+T-5871 卡含7条 scope、实际只改1文件仍正确，因为前置实现已存在（V:681–684）。scope 数不等于应该修改数。
+T-6167 约10分钟的单例不能推出通用耗时上限（V:719）。
+[[UNVERIFIED: 安全粒度上限 N 个文件/M 分钟 | 已查 B:229–238、V:656–724 | 无按粒度分组的充分样本，不给经验点估计]]
+量级自检：文件/条目数为个位数示例，耗时为分钟示例。不得把样本成功率外推为总体可靠性。
+
+## 4 拆分、依赖与串行
+
+1. 先按 workspace 拆：每张子卡只对应一个实际 Git 仓根（D:911–964）。
+2. 再按可独立验收产物拆：实现与它所必需的测试放同卡，不能为了缩 scope 拆掉质量条件（G7）。
+3. 将下游需要的上游产物写成明确路径、版本或行为约定。不要仅写“等上一项完成”。
+4. PM dependencies 引用真实任务 ID。bridge 从 PM tasks.dependencies 读，不从卡 goal 的自然语言猜（B:1145–1218）。
+5. 未满足依赖的队列行置 blocked_deps，满足后回 queued。与 workspace 等待不是同一状态（B:1220–1267）。
+6. 已关闭依赖状态 done/outscoped/void/archived 被视为满足。failed/cancelled 被释放，不代表其产物可用（B:1133–1134、1145–1218）。
+7. 错误格式、缺失任务、自依赖等采取容错，不能靠该机制保证依赖图质量。登记者必须人工查图（B:1145–1218）。
+8. 同仓卡即使文件不重叠，当前仍按 workspace 串行。不要把“不改同一文件”当解锁依据（D:1010–1033）。
+9. 不同仓仅在全局槽位允许时并发。task_id 单飞、并发上限、workspace 互斥三门互不替代。
+10. 外部 DSH agent 不自动成为 ATR 队列占用者。派给 ATR 后不得另起一名执行者同时改该仓（V:619–637）。
+
+拆分示例：配置兼容先完成，依赖测试卡再核对兼容别名并补回归。T-5871 复跑只改测试是正确增量，而非漏做配置（V:681–684）。
+T-5483 blocked_deps 是依赖未解除的样本，不能靠重复入队解决（V:560。G12）。
+
+## 5 派前清单与模板
+
+### 提交者勾选
+
+- [ ] G1：资格信号、状态、负责人和 notes 长度满足。无排除标签。
+- [ ] G2：task_id/goal 非空。scope 只有真实路径，不是行为句。
+- [ ] G3：跨仓信号对应明确 workspace，不靠 cwd 推断。
+- [ ] G4：没有卡生成失败/fallback 告警。AC 已重建。
+- [ ] G5：scope 至少一条真实目标，不是空字符串占位。
+- [ ] G6：逐条列 AC 路径与 scope 覆盖关系，含测试与核验脚本。
+- [ ] G7：代码有 tests 或明确禁令或合格 constraints 替代核验。verification 不顶替此项——R5 只扫 constraints。
+- [ ] G8：已收窄 glob，并在实际任务仓检查，不依赖 PM 仓命中数。
+- [ ] G9：workspace 是存在且含 .git 的仓根。结构化值使用绝对路径。
+- [ ] G10：该仓没有正在执行的 ATR/外部 agent 冲突。同仓等待而非重复启动。
+- [ ] G11：全局并发槽位可用。不可用时接受排队，不宣称执行失败。
+- [ ] G12：同 task_id 无活跃重复队列。依赖与现有结果已回读。
+
+### 带注释完整模板
+
+此模板是**编写包**，不是某个 PM 接口的完整参数表。提交时按接口拆 PM 元数据与 task_card。
+所有占位必须替换。示例脚本不保证存在，不得直接派发。
+
+```yaml
+# PM 元数据：另经 PM 工具登记。不混进 ATR 卡字段
+pm:
+  task_id: "<PM实际编号>"
+  tags: [auto]                 # G1。需确认任务确已准备自动执行
+  status: todo                # G1。doing 也可入队
+  assignee: ""                # G1。非空须符合允许集合
+  workspace: "/absolute/repo" # G3/G9。不填 ~，不填源码子目录
+  dependencies: []             # 上游实际 PM ID。注意失败依赖会被释放
+  notes: >-
+    <背景、目标、约束、验收及产出，至少30字符。不要用空格凑长度>
+# task_card：字段来自 B:229–238
+card:
+  task_id: "T-<PM实际编号>"    # G2/G12。不自造已存在的任务号
+  goal: "<唯一可验收目标>"
+  in_scope:                   # G5/G6/G7。先读仓目录再填
+    - "src/foo.py"
+    - "tests/test_foo.py"
+    - "docs/foo.md"
+  out_of_scope:
+    - "不改其他模块"
+    - "不部署、不对外发送"
+  acceptance_criteria:
+    - "python3 -m pytest tests/test_foo.py -q 退出码为 0"
+    - "docs/foo.md 中 验收结果 下含 literal_anchor"
+    - "grep -c obsolete_anchor docs/foo.md == 0"
+  constraints:
+    - "只运行该任务的定向测试，不运行全量测试"
+    - "不安装依赖、不 push、不写生产库"
+  output_files:
+    - "src/foo.py"
+    - "tests/test_foo.py"
+    - "docs/foo.md"
+  output_format: code         # 六值见第2节。script 的提示冲突见缺陷表
+  verification:
+    command: "python3 -m pytest tests/test_foo.py -q"
+    expected_output: ""       # 不猜输出文本。已知确定锚才填写
+    timeout_sec: 300           # 秒。没有可信命令则 verification: null
+  context_files: []            # 必读资料最多10项，不能当成改动授权
+```
+
+模板只展示字段齐备与语法。行为测试的预言、失败锚和充分性必须来自实际任务，不能用示例字面锚充当证据。
+
+## 6 历史卡改造
+
+先查同 task_id 队列和最新结果，再分四类。改造示例是建议文本，**本次未修改 PM**。
+“改后”区分真实已复跑记录与仅拟议改法，避免把编辑建议说成成功派发。
+
+| 类别 | 判断 | 动作 |
+|---|---|---|
+| A 可直接保留/复用 | 目标、路径、验收均已有成功证据 | 保留证据。已完成卡不要为扩样重新执行 |
+| B 补齐后可派 | 目标明确，仅 scope/workspace/AC 存在局部缺口 | 补齐后重新建卡、走门。不是删除错误串 |
+| C 拆分或澄清后再派 | 依赖/仓根/目标混杂或缺失 | 拆子卡、明确上游产物，暂不自动执行 |
+| D 停放/不派 | 目标已失效、证据不可恢复或依赖外部授权 | 记录停放原因，移交人工，不伪造验收 |
+
+### A 类：T-6167，真实成功样本
+
+- 改前：writeoff 选择器 LIKE 下划线未转义，回归中存在 xfail（V:710–717）。
+- 实际准备：补 auto 并由 todo 改 doing。这是当次人工准备，不是 ATR 开始自动改状态的证据（V:714）。
+- 改后：真实提交 `72a8301`，定向测试44 passed/0 xfailed，裁决 approved（V:716–718）。
+- 复用写法：目标保持窄修复，scope 包含实现与定向测试。下一张同类卡重新核对路径，不复制旧基线数字。
+
+### B 类：T-5347，真实补卡后复跑
+
+- 改前：AC 引用 scripts/validate.py，但 scope 不含它，被 preflight 拒绝（V:558）。
+- 改后：scope 包含 pack.yaml、scripts/sync_skill_layers.py、scripts/preset_budget.py、preset 配置及 tests/test_skill_layers.py（V:658）。
+- 改后验收：`python3 -m pytest tests/test_skill_layers.py -q`，33 passed，reviewer 裁决 approved、PM review/100（V:662–665）。
+- 判据：必须用与真实目标匹配的验收替换陈旧路径，不是把任意脚本补进 scope 就算修复。
+
+### C 类：T-5483，依赖停放样本
+
+- 改前事实：被标 blocked_deps，现有证据仅证明依赖阻塞（V:560）。
+- 拟议改后：回读 dependencies 的真实任务 ID，写出每个上游的产物与状态。条件满足后由 bridge 重入 queued（B:1234–1267）。
+- [[UNVERIFIED: T-5483 具体上游内容及改造后成功记录 | 已查 V:560 | 本次未取得对应完整上游卡，不编造前后效果]]
+- 若依赖已经 failed/cancelled，代码可能释放队列。人工仍须核对所需产物是否真的存在。
+
+### D 类：T-4479，路径臆造导致暂不派
+
+- 改前：scope 指向不存在的 `src/agent_task_runner/loop_kit/*`，被记录为路径臆造（V:556、562）。
+- 拟议改后：先在实际仓读 `src/loop_kit/` 下具体目标，改成有限路径并重新形成行为 AC。未完成前停放。
+- 未把“前缀改正”写成任务已完成。无法由现存卡确定具体文件时，保留未核实而不是继续猜。
+- 该类是当前证据不足的暂不派，不等同于判定任务永久无价值。
+
+## 7 ATR↔PM↔DSH 交接协议
+
+责任直接引用 [边界文件七项归属表](/home/gw/opt/agent-task-runner/docs/atr-dsh-boundary.md#L44-L55)，本文不另造第二张归属表。
+PM 管业务状态，ATR 管执行循环与质量证据，DSH 不复制 ATR 调度。不变式以 [边界文件](/home/gw/opt/agent-task-runner/docs/atr-dsh-boundary.md#L60-L70) 为准。
+
+### 接单前与开始
+
+1. DSH/登记者查 PM 卡、同 task_id 活跃行、workspace 占用及依赖。通过前述清单后交给既有 ATR 入口。
+2. 入队产生 task_uuid 与 loop_dir，队列初始 queued。UUID 不是任务身份，也不是完成凭证（B:3558–3570）。
+3. dispatch_atr 写卡和 workspace_path、初始化运行文件后启动进程。派发器记录 worker_pid/workspace（B:1561–1670。D:759–765）。
+4. **当前缺口**：该开始路径没有把 PM tasks.status 自动改 doing，也没有 ATR-START notes 块。queue running 不能代称 PM doing。
+5. **未实现提案**：开始时由唯一 bridge 写幂等 ATR-START，包含 task_id、task_uuid、workspace、loop_dir、开始时间、PID。仅在任务仍可接单时更新 doing。
+6. 提案落地前，人工接管者必须回读队列确认是否已跑，不能因 PM 仍 todo 再派一次。
+
+### 结束与状态回写
+
+| 事实 | 当前回写 | 交接解释 |
+|---|---|---|
+| 成功完成 | 队列 done，写 worker/reviewer JSON、finished_at、ATR-DONE。tasks 从 todo/doing 改 review/100 | 等人工/业务接受，不自动置 done（B:2626–2685） |
+| 最终失败 | 先尝试重试/证据处置。终止后写 ATR-FAILED，todo/doing 转 review | review 不是成功，必须看结果与拒因（B:2963–3030） |
+| 前置失败 | 对应 precondition 处理写 blocked | 修前置而非盲目重跑（B:2706–2787） |
+| 依赖未满足 | 队列 blocked_deps | 不与任务 blocked、workspace queued 混同（B:1220–1267） |
+| 同仓被占 | 回 queued，error 记 blocked_workspace | 等待是正常调度结果（D:727–740） |
+
+部分成功将队列置 partial_success、PM todo/doing 转 review，并使用独立 ATR-PARTIAL_SUCCESS 块。不得将其并入全成功（B:2149–2199、3074–3076）。
+本文没有改变 PM 的业务关闭权。最终 done 应由有权验收者按项目流程决定。
+
+### 报告、notes 与重试
+
+- loop_dir 根由 PM_LOOP_RUNS_DIR 决定，默认 PM 仓 data/loop_runs。每轮队列保留自身绝对路径（B:41、3558–3559）。
+- 交接最小证据：PM ID、task_uuid、队列状态、workspace、loop_dir、提交、实际验收命令/退出码、reviewer 结果。缺项明确报缺。
+- 队列结果 JSON 与磁盘报告相互核对。PM notes 是摘要，不替代原始报告和真实 git 变更。
+- notes 块边界为 `<!-- ATR-{key}-BEGIN -->` 与 `<!-- ATR-{key}-END -->`，key 包括 DONE、FAILED、PARTIAL_SUCCESS，前置失败另用 PRECONDITION_FAILED（B:3074–3093、2731、2775）。
+- upsert 仅替换同类型块，异类型块继续并存。当前读者必须结合队列与时间判断最新结果（B:3079–3093。V:698）。
+- 重试前先读取既有提交与失败类型。T-5356 曾有真实提交却被计入其他任务的越界文件，不能据失败标签宣称零产出（V:619–637）。
+- 派发前清旧报告是防止陈旧结果误触发，不等于长期归档。保留项与清理项见 B:1529–1558。
+- **未实现提案**：每次归档保存卡、命令输出、worker/reviewer 报告、提交/差异与时间索引。保留策略需独立实现和恢复演练。
+- [[UNVERIFIED: “11月10次失败仅剩5个 loop_dir” | 已查允许读取的 V:527–776 及 B:1529–1558 | 未取得该历史盘点原始清单，不据此断言清理丢失比例]]
+
+### 交接后的禁做项
+
+- DSH 不复制队列轮询、不并行执行同一已派任务、不绕 G10/G12 重开 worker。
+- 不把“已入队/已受理”写成“已完成”。不把 exit 0 或提交存在替代 reviewer 与业务验收。
+- 不把 permission denied、授权等待或人工中止当成普通失败自动重试。
+- PM 写回由持有写权限的 project 会话/bridge 承担。写作会话仅交付规范与待登记缺口。
+
+## 已知缺陷与未覆盖面
+
+| 状态 | 缺陷/边界 | 证据与当前处置 |
+|---|---|---|
+| 已修复，主调用路径 | 建卡器缺仓库视野导致路径臆造 | V:573–596 的 bad9ae7。dispatcher 传 repo_root，卡作者仍先查路径 |
+| 未修复，另一入口 | PM 写工具调用 build_task_card 不传 repo_root | W:2766。不能把主路径修复外推为所有入口已修 |
+| 已修复，范围有限 | 外部任务显式标记的提交误算本卡越界 | V:630–637 的1938611。仅覆盖明确标其他任务的提交 |
+| 未修复/未覆盖 | 无任务标记的外部提交、通用附带改动 | V:637–646。锁文件例外不等于通用 scope 豁免 |
+| 已修复，证据为试点 | workspace 列与旧 notes 门口径不一致 | D:491–498。V:696。不意味着隔离外部 agent |
+| 未修复 | ATR-DONE 与旧 ATR-FAILED 并存 | B:3079–3093。V:698。读最新队列结果，不凭块是否存在判断 |
+| 未实现 | 开始时 PM doing/ATR-START 登记 | B:1561–1670、D:759–765。第7节仅为提案 |
+| 未修复 | glob 计数用 PM 根而非任务仓，且含 * 均检查 | D:564–572。提交者在任务仓另核，不声称门已正确覆盖跨仓 |
+| 未覆盖 | AC 四槽、人工比例、端到端充分性未在卡契约强制 | B:199–225 对比447–478。人工清单不能冒充机器保证 |
+| 未统一 | output_format 描述含 script，但 schema 六值不含 | B:190–197、236。模板采用六值，不否认兼容分支 |
+| 未统一 | py_compile 可填命令却不算行为核验 | B:214、223。补行为判据，不以编译通过收口 |
+| 未覆盖 | AC 路径正则不是完整路径解析器，scope glob 覆盖有宽松回退 | D:590–688。无拒因不是完整范围证明 |
+| 未验证 | 归档保留期、历史目录完整率及恢复能力 | 历史统计缺原清单。B:1529–1558 只证明派发前清理逻辑 |
+| 未标定 | 可派粒度的文件数/分钟数上限 | 第3节 UNVERIFIED。不以单例耗时制定硬门 |
+
+规范维护：改变门、字段或状态映射时，先改实现和测试，再逐条更新本文行号与真实反例。README 最后同步。
+验收本文时须分别判“来源和结构齐备”与“足以指导接单”。不得用 lint 无报错代替独立内容审阅。
+
+
