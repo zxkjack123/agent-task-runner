@@ -10631,19 +10631,53 @@ def _scope_path_matches(path: str, patterns: list[str]) -> bool:
     return False
 
 
+_MANIFEST_LOCK_PAIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # 声明依赖变更的清单文件 → 必须同步重写的锁文件（机械后果）。
+    # T-5502 实测：卡里 in_scope 有 pyproject.toml 无 uv.lock，worker 加依赖后
+    # 锁文件必须跟着改，却被判 scope violation → blocked、rc=10，白跑一轮；
+    # 而它的改动本身是对的（commit f5940a0，主仓复跑验收 31 passed）。
+    # 与 tests/ 同类：**声明的改动的机械后果必须视为在 scope 内**。
+    ("pyproject.toml", ("uv.lock", "poetry.lock", "Pipfile.lock")),
+    ("requirements.txt", ("uv.lock", "requirements.lock")),
+    ("Pipfile", ("Pipfile.lock",)),
+    ("package.json", ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "npm-shrinkwrap.json")),
+    ("Cargo.toml", ("Cargo.lock",)),
+    ("go.mod", ("go.sum",)),
+    ("Gemfile", ("Gemfile.lock",)),
+    ("composer.json", ("composer.lock",)),
+    ("pubspec.yaml", ("pubspec.lock",)),
+)
+
+
+def _implied_lock_patterns(patterns: list[str]) -> list[str]:
+    """清单文件在 scope 内时，其锁文件一并视为在 scope 内。
+
+    只做**单向放宽**：清单不在 scope 内时不会凭空放行锁文件，所以越界仍然拦得住。
+    """
+    implied: list[str] = []
+    for manifest, locks in _MANIFEST_LOCK_PAIRS:
+        if _scope_path_matches(manifest, patterns):
+            implied.extend(locks)
+    return implied
+
+
 def _card_scope_violations(card: dict, changed_paths: list[str]) -> list[dict[str, str]]:
     """Changed paths that fall outside the card's own ``in_scope`` (T-5645).
 
     A card that declares no path-shaped ``in_scope`` makes no scope claim, so it
     cannot violate one; the gate stays out of the way of pre-existing cards.
+
+    锁文件按 ``_implied_lock_patterns`` 放宽：清单文件（pyproject.toml 等）在
+    in_scope 内时，其锁文件是依赖变更的机械后果，不算越界（T-5502 实测）。
     """
     patterns = [str(x) for x in (card.get("in_scope") or [])]
     if not any(_looks_path_shaped(p) for p in patterns):
         return []
+    effective = patterns + _implied_lock_patterns(patterns)
     return [
         {"path": path, "reason": "out_of_scope"}
         for path in changed_paths
-        if not _scope_path_matches(path, patterns)
+        if not _scope_path_matches(path, effective)
     ]
 
 

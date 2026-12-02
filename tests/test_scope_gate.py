@@ -406,3 +406,34 @@ def test_round_gate_receives_the_repo_root(monkeypatch, tmp_path: Path) -> None:
     """T3: the round test fakes the diff, so assert which repo root the gate got."""
     recorded, _ = _drive_round(monkeypatch, tmp_path)
     assert recorded and recorded[0]["repo_root"] == orchestrator.ROOT, recorded
+
+
+# ── 锁文件：清单文件在 scope 内时，锁文件是机械后果，不算越界（T-5502）─────
+# 2026-12-02 实测：T-5502 的 in_scope 有 pyproject.toml 无 uv.lock，worker 加
+# 依赖后锁文件必须跟着重写 → 被判 scope violation → 卡 blocked、rc=10，白跑
+# 一轮；而它的改动是对的（commit f594a0，主仓复跑验收 31 passed）。
+
+
+def test_lockfile_allowed_when_manifest_in_scope() -> None:
+    card = {"in_scope": ["tests/test_dsh_backend.py", "pyproject.toml", ".github/workflows/*.yml"]}
+    changed = ["tests/test_dsh_backend.py", "pyproject.toml", "uv.lock", ".github/workflows/loop-ci.yml"]
+    assert orchestrator._card_scope_violations(card, changed) == []
+
+
+def test_lockfile_still_violates_when_manifest_absent() -> None:
+    """单向放宽：清单不在 scope 内时，锁文件越界仍拦得住。"""
+    card = {"in_scope": ["tests/test_dsh_backend.py"]}
+    assert orchestrator._card_scope_violations(card, ["uv.lock"])
+
+
+def test_lockfile_does_not_excuse_unrelated_paths() -> None:
+    """放宽只覆盖锁文件本身，不连带放过同轮其它越界文件。"""
+    card = {"in_scope": ["pyproject.toml"]}
+    got = orchestrator._card_scope_violations(card, ["uv.lock", "src/loop_kit/_core.py"])
+    assert [v["path"] for v in got] == ["src/loop_kit/_core.py"]
+
+
+def test_js_and_rust_lockfiles_follow_their_manifests() -> None:
+    assert orchestrator._card_scope_violations({"in_scope": ["package.json"]}, ["package-lock.json"]) == []
+    assert orchestrator._card_scope_violations({"in_scope": ["Cargo.toml"]}, ["Cargo.lock"]) == []
+    assert orchestrator._card_scope_violations({"in_scope": ["go.mod"]}, ["go.sum"]) == []
