@@ -10796,6 +10796,73 @@ def _is_path_shaped(pattern: str) -> bool:
     return not any(ch.isspace() for ch in pattern)
 
 
+_TASK_REF_RE = re.compile(r"#(t-\d+)", re.IGNORECASE)
+
+
+def _foreign_commit_paths(
+    base_sha: str,
+    head_sha: str,
+    task_id: str,
+    *,
+    repo_root: Path | None = None,
+) -> set[str]:
+    """``base..head`` 里**不属于本任务**的提交所触达的路径（T-4479/T-5356 实测）。
+
+    现场（2026-12-02）：T-5356 的 scope 违规报了 8 条，其中
+    - 6 条 `releases/dsh-web-tui-023rc3-20261202/*` 来自 `7baa573`（**T-6173**），
+    - 1 条 `scripts/compaction_canonical.json` 来自 `8f08079`（**T-6166**），
+    - 只有 `scripts/validate.py` 真是它自己改的。
+
+    原因是 `base..head` 覆盖了**同时段其它 agent 在本仓的提交**——`git diff` 分不清
+    谁改的。多 agent 共用工作区时这会把别人的产出算到本 worker 头上，给出一个
+    谁也修不动的失败。
+
+    这里按提交信息里的 `#T-<id>` 归属判定：**只要某路径被任一「非本任务」的提交
+    碰过，就把它从越界判定里剔除**。这是**单向放宽**——worker 自己越界的文件仍会被
+    抓（它只出现在自己的提交里）；不在范围里的改动照旧按原逻辑处理。
+    """
+    if not base_sha or not head_sha or base_sha == head_sha or not task_id:
+        return set()
+    root = repo_root if repo_root is not None else ROOT
+    marker = task_id.lower()  # 与 _TASK_REF_RE 的捕获组同形（不含 '#'）
+    try:
+        log = subprocess.run(
+            ["git", "-C", str(root), "log", "--format=%H%x09%s", f"{base_sha}..{head_sha}"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if log.returncode != 0:
+        return set()
+
+    foreign: set[str] = set()
+    for line in log.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        sha, subject = line.split("\t", 1)
+        # 归属判据：**只有明确声明了别的任务号**才算他人提交。
+        # 刻意不用「不含本任务号即他人」——那会 fail-open：worker 提交时忘了写
+        # `#T-<id>`，它自己的越界文件就会被当成本他人产出而放行。
+        claimed = {m.lower() for m in _TASK_REF_RE.findall(subject)}
+        if not claimed or marker in claimed:
+            continue
+        try:
+            show = subprocess.run(
+                ["git", "-C", str(root), "show", "--name-only", "--no-renames", "--format=", sha.strip()],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if show.returncode != 0:
+            continue
+        foreign.update(p.strip() for p in show.stdout.splitlines() if p.strip())
+    return foreign
+
+
 def _changed_paths_since(
     base_sha: str,
     head_sha: str,
@@ -10960,6 +11027,29 @@ def _unexecutable_acceptance_warning(flagged: list[dict[str, object]]) -> str:
     return "\n".join(lines)
 
 
+def _own_round_paths(
+    task_card: dict,
+    base_sha: str,
+    head_sha: str,
+    *,
+    repo_root: Path | None = None,
+) -> list[str]:
+    """本轮改动路径，剔除**其它任务提交**碰过的那些（并发 agent 共用仓时必需）。
+
+    见 `_foreign_commit_paths` 的事故说明。没有任务号或拿不到提交信息时，
+    退化成原行为（`_changed_paths_since`），绝不因为"算不出归属"就放过越界。
+    """
+    changed = _changed_paths_since(base_sha, head_sha, repo_root=repo_root)
+    if not changed:
+        return changed
+    task_id = str(task_card.get("task_id") or "").strip()
+    # 任务号缺失时 `_foreign_commit_paths` 自己会返回空集，这里无需重复判断。
+    foreign = _foreign_commit_paths(base_sha, head_sha, task_id, repo_root=repo_root)
+    if not foreign:
+        return changed
+    return [p for p in changed if p not in foreign]
+
+
 def _enforce_card_scope(
     *,
     state: dict,
@@ -10977,7 +11067,8 @@ def _enforce_card_scope(
     gap the T-5616 review found in the dsh fallback).
     """
     violations = _card_scope_violations(
-        task_card, _changed_paths_since(base_sha, head_sha, repo_root=repo_root)
+        task_card,
+        _own_round_paths(task_card, base_sha, head_sha, repo_root=repo_root),
     )
     if not violations:
         return
