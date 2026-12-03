@@ -20,12 +20,18 @@
   行号是唯一真源（从规范里解析），锚点表只记「谁应该在这个区间里」，不重复
   粘贴行号，否则同一事实存两处，改一处就静默失效。
 
-默认只核对 README 摘要所覆盖的六道 preflight 硬门（§1 的 R1–R6 = G3–G8）。
-`--all-gates` 才把 G1/G2/G9–G12 与正文散文里的取证引用一并算进来：`V:xxx`
-这类引用随试点卡追加而移动，塞进默认门禁会让它天天报红，红久了就没人看。
+默认只核对 README 摘要所覆盖的六道 preflight 硬门（§1 的 R1–R6 = G3–G8），
+且**把门表那几行上的每一条 `文件:行号` 都做区间校验**（含拒因、真实反例卡号、
+一步修法列里的取证引用——它们同样会腐烂）。锚点配对只认「权威实现」列。
 
-不做的事（写清楚，免得被当成已覆盖）：句子里 `B:403、415–478` 这种**续写**
-形态只继承前一个简称做区间校验，不参与锚点配对；测试文件自身不做行号校验。
+`--all-gates` 才把 G1/G2/G9–G12 与**门表之外**正文散文里的取证引用一并算进来：
+`V:xxx` 这类散文引用随试点卡追加而移动，塞进默认门禁会让它天天报红，红久了
+就没人看。注意默认模式的覆盖面是「六道门行」，不是「全文」。
+
+不做的事（写清楚，免得被当成已覆盖）：
+- 句子里 `B:403、415–478` 这种**续写**形态只继承前一个简称做区间校验，不参与锚点配对；
+- 默认模式只覆盖门表行，§0/§2–§7 散文里的引用要 `--all-gates` 才核；
+- 只校验「行号还在范围内 / 该行的锚点还在」，不校验引用与判据的语义是否匹配。
 
 脚本全程只读：不写工作区、不改规范、不碰网络、不启常驻进程。
 
@@ -128,13 +134,20 @@ KNOWN_GATES: frozenset[str] = frozenset(gate for gate, _, _ in GATE_ANCHORS)
 
 @dataclass(frozen=True)
 class Citation:
-    """规范里的一处 `简称:起行–止行` 引用。"""
+    """规范里的一处 `简称:起行–止行` 引用。
+
+    `authoritative` 表示这条引用是否位于门表**「权威实现（文件:行号）」列**：
+    区间校验对门表行上的每条引用都做（拒因/反例/一步修法列里的取证引用同样会
+    腐烂），而锚点配对只认权威实现列——反例列里的 `D:513–530` 不是门的实现位置，
+    拿它配锚点只会得到"看起来合理"的误报。
+    """
 
     gate: str | None
     code: str
     start: int
     end: int
     spec_line: int
+    authoritative: bool = False
 
     @property
     def label(self) -> str:
@@ -174,6 +187,7 @@ class Report:
     citations: list[Citation] = field(default_factory=list)
     mapped: int = 0
     symbol_checked: int = 0
+    anchors_skipped: int = 0
     files_checked: dict[str, str] = field(default_factory=dict)
     file_sizes: dict[str, int] = field(default_factory=dict)
 
@@ -191,10 +205,10 @@ def parse_aliases(spec_text: str) -> dict[str, str]:
 def parse_citations(spec_text: str) -> list[Citation]:
     """解析规范里全部引用。
 
-    只把门表**「权威实现（文件:行号）」那一列**算作该门的引用（`gate` 有值）；
-    同一行其他列（拒因、真实反例卡号、一步修法）里的取证引用一律 `gate=None`，
-    只做区间校验。否则反例卡号列里的 `D:513–530` 会被当成门的权威实现去配锚点，
-    得到"看起来合理"的误报。
+    门表行上的**每条**引用都归属该门（`gate` = 行首门 ID），因为拒因/真实反例/
+    一步修法列里的取证引用同样会腐烂，默认模式必须做区间校验；其中只有
+    「权威实现（文件:行号）」列（第 3 格）标 `authoritative=True`，锚点配对只用它。
+    否则反例卡号列里的 `D:513–530` 会被当成门的实现位置去配锚点，得到误报。
 
     续写形态（`B:403、415–478` 的 `415–478`）继承同一格内前一个简称，这样它至少
     能做区间校验，不会被当成散落数字忽略掉。
@@ -206,14 +220,13 @@ def parse_citations(spec_text: str) -> list[Citation]:
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
             # [0] 门 ID+名称、[1] 判据、[2] 权威实现、[3..] 拒因/反例/一步修法
             for index, cell in enumerate(cells):
-                gate_id = gate.group("gate") if index == 2 else None
-                out.extend(_citations_in(cell, gate_id, lineno))
+                out.extend(_citations_in(cell, gate.group("gate"), lineno, authoritative=(index == 2)))
         else:
-            out.extend(_citations_in(line, None, lineno))
+            out.extend(_citations_in(line, None, lineno, authoritative=False))
     return out
 
 
-def _citations_in(text: str, gate_id: str | None, lineno: int) -> list[Citation]:
+def _citations_in(text: str, gate_id: str | None, lineno: int, *, authoritative: bool) -> list[Citation]:
     """从一段文本里取出引用；续写形态沿用本段前一个简称。"""
     out: list[Citation] = []
     last_code: str | None = None
@@ -224,7 +237,16 @@ def _citations_in(text: str, gate_id: str | None, lineno: int) -> list[Citation]
         start = int(m.group("start") or m.group("cstart"))
         end = int(m.group("end") or m.group("cend") or start)
         last_code = code
-        out.append(Citation(gate=gate_id, code=code, start=start, end=end, spec_line=lineno))
+        out.append(
+            Citation(
+                gate=gate_id,
+                code=code,
+                start=start,
+                end=end,
+                spec_line=lineno,
+                authoritative=authoritative,
+            )
+        )
     return out
 
 
@@ -235,6 +257,24 @@ def _load_lines(path: Path) -> list[str]:
 def _resolve_path(raw: str, spec_path: Path) -> Path:
     p = Path(raw)
     return p if p.is_absolute() else (spec_path.parent / p)
+
+
+def _pattern_hits(lines: list[str], pattern: str) -> list[int]:
+    """锚点正则在该文件里命中的行号（1-based）。"""
+    regex = re.compile(pattern)
+    return [i + 1 for i, line in enumerate(lines) if regex.search(line)]
+
+
+def _anchor_gap(citation: Citation, hits: list[int]) -> tuple[int, int]:
+    """排序键：整份文件都找不到的锚点排最前（"判据没了"的强信号），
+    其余按离这条引用的行距排序。"""
+    if not hits:
+        return (0, 0)
+    distance = min(
+        0 if citation.start <= h <= citation.end else min(abs(h - citation.start), abs(h - citation.end))
+        for h in hits
+    )
+    return (1, distance)
 
 
 def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = None) -> Report:
@@ -293,9 +333,10 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
     #   · 某条引用一个锚点都没落进去 → 这条引用漂移（Finding，exit 1）；
     #   · 某个锚点落不进任何引用，且该 (门, 简称) 下没有"无线可落"的引用可归咎
     #     → 锚点表与规范不同步（error，exit 2），不静默跳过。
+    # 锚点配对只认权威实现列；区间校验用的是上面全部 report.citations。
     by_gate: dict[str, list[Citation]] = {}
     for citation in report.citations:
-        if citation.gate:
+        if citation.gate and citation.authoritative:
             by_gate.setdefault(citation.gate, []).append(citation)
 
     groups: dict[tuple[str, str], list[str]] = {}
@@ -303,6 +344,11 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
         if gates is not None and gate not in gates:
             continue
         groups.setdefault((gate, code), []).append(pattern)
+
+    selected = [
+        (gate, code) for gate, code, _ in GATE_ANCHORS if gates is None or gate in gates
+    ]
+    report.anchors_skipped = sum(1 for gate, code in set(selected) if cache.get(code) is None)
 
     for (gate, code), patterns in sorted(groups.items()):
         lines = cache.get(code)
@@ -317,11 +363,7 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
             # --all-gates 模式按"规范里出现的门"为准，不替规范补门
             continue
 
-        def _hits(pattern: str) -> list[int]:
-            regex = re.compile(pattern)
-            return [i + 1 for i, line in enumerate(lines) if regex.search(line)]
-
-        located = {pattern: _hits(pattern) for pattern in patterns}
+        located = {pattern: _pattern_hits(lines, pattern) for pattern in patterns}
         covered: set[tuple[int, int]] = set()
         leftovers: list[str] = []
         for pattern, hits in located.items():
@@ -336,19 +378,8 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
         for citation in uncovered:
             # 报「离这条引用最近」的那个锚点，而不是永远报第一条：否则两条引用
             # 同时漂移时，后一条会被安上前一条的符号，输出看起来合理但是错的。
-            def _gap(pattern: str) -> tuple[int, int]:
-                """排序键：整个文件都找不到的锚点排最前（那是"判据没了"的强信号），
-                其余按离这条引用的行距排序。"""
-                hits = located[pattern]
-                if not hits:
-                    return (0, 0)
-                distance = min(
-                    0 if citation.start <= h <= citation.end else min(abs(h - citation.start), abs(h - citation.end))
-                    for h in hits
-                )
-                return (1, distance)
-
-            symbol = min(patterns, key=_gap)
+            gaps = {pattern: _anchor_gap(citation, located[pattern]) for pattern in patterns}
+            symbol = min(patterns, key=gaps.__getitem__)
             hits = located[symbol]
             here = "、".join(f"{code}:{h}" for h in hits[:3]) if hits else "整份文件的任何位置都不存在"
             report.findings.append(
@@ -387,8 +418,13 @@ def format_report(report: Report) -> str:
         lines.append("  → 以代码为准，逐条更新 docs/atr-intake-spec.md 的行号后再让 `--check` 归零。")
     elif not report.errors:
         sizes = "、".join(f"{code} {size} 行" for code, size in sorted(report.file_sizes.items()))
+        skipped = (
+            f"，另有 {report.anchors_skipped} 条登记锚点因目标文件不可读跳过"
+            if report.anchors_skipped
+            else ""
+        )
         lines.append(
-            f"规范引用一致：门引用 {report.symbol_checked} 条、行号区间 {report.mapped} 条（{sizes}）。"
+            f"规范引用一致：门引用 {report.symbol_checked} 条、行号区间 {report.mapped} 条（{sizes}{skipped}）。"
         )
     return "\n".join(lines)
 

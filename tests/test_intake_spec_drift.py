@@ -63,7 +63,10 @@ def _load_module():
 checker = _load_module()
 
 
-def _build_fixture(tmp_path: Path, gates: tuple[str, ...] = SYNTHETIC_GATES) -> tuple[Path, dict[str, list[tuple[int, int]]]]:
+def _build_fixture(
+    tmp_path: Path,
+    gates: tuple[str, ...] = SYNTHETIC_GATES,
+) -> tuple[Path, dict[str, list[tuple[int, int]]]]:
     """在 tmp_path 造一份最小规范 + 目标文件；返回 (spec 路径, {门: [(起, 止), ...]})。
 
     目标文件里每条锚点独占一段（锚点行 + 注释行），段与段之间不相邻，这样区间
@@ -87,7 +90,7 @@ def _build_fixture(tmp_path: Path, gates: tuple[str, ...] = SYNTHETIC_GATES) -> 
     rows = []
     for gate in gates:
         cites = "、".join(f"D:{start}–{end}" for start, end in spans[gate])
-        rows.append(f"| {gate} 合成门 | 判据文字 | {cites} | 无统一拒因串 | 未核实 | 一步修法 |")
+        rows.append(f"| {gate} 合成门 | 判据文字 | {cites} | 无统一拒因串 | 未核实（D:1–2） | 一步修法 |")
     spec_text = "\n".join(
         [
             "## 0 适用范围与版本",
@@ -168,6 +171,47 @@ def test_anchor_deleted_from_file_is_reported(tmp_path, capsys):
     assert "整份文件的任何位置都不存在" in out
 
 
+def test_out_of_range_in_non_authoritative_column_is_drift(tmp_path, capsys):
+    """门表的**非权威列**（这里放真实反例卡号）也要做区间校验。
+
+    锚点配对只认「权威实现」列，但拒因/反例/一步修法列的取证引用同样会腐烂；
+    默认模式若把它们整片排除，就会出现"README 说在核、实际没核"的假绿。
+    """
+    spec, _ = _build_fixture(tmp_path)
+    lines = spec.read_text(encoding="utf-8").splitlines()
+    # 只改 G6 那一行：三行门表都带同一个反例引用，按行定位免得不小心改到别的门
+    target = next(i for i, line in enumerate(lines) if line.startswith("| G6"))
+    assert "未核实（D:1–2）" in lines[target]
+    lines[target] = lines[target].replace("未核实（D:1–2）", "未核实（D:9999–10001）", 1)
+    spec.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    rc = checker.main(["--check", "--spec", str(spec), "--gate", "G6"])
+    out = capsys.readouterr().out
+    assert rc == checker.EXIT_DRIFT
+    assert "规范 G6 条 → 代码 D:9999–10001 行超出文件范围" in out
+
+
+def test_non_authoritative_citation_never_claims_an_anchor(tmp_path):
+    """反例列的引用归属该门（区间校验），但不得被拿去配锚点（authoritative=False）。"""
+    spec, _ = _build_fixture(tmp_path)
+    report = checker.check(spec, gates=("G6",))
+    assert report.findings == []
+    flags = [(c.code, c.authoritative) for c in report.citations if c.gate == "G6"]
+    assert flags.count(("D", True)) == len(report.citations) - flags.count(("D", False))
+    assert ("D", False) in flags, "反例列的 D:1–2 应作为非权威引用被解析出来"
+    assert report.symbol_checked == 2, "G6 的两条权威引用各核一次"
+
+
+def test_skipped_anchors_are_reported_not_hidden(tmp_path, capsys):
+    """目标文件不可读时跳过的锚点数要说出来：不覆盖 ≠ 已覆盖。"""
+    spec, _ = _build_fixture(tmp_path)
+    (tmp_path / "dispatcher.py").unlink()
+    rc = checker.main(["--check", "--spec", str(spec), "--gate", "G3"])
+    out = capsys.readouterr().out
+    assert rc == checker.EXIT_UNUSABLE
+    assert "简称 D 指向的文件不可读" in out
+
+
 def test_unknown_gate_id_is_unusable_not_green(tmp_path, capsys):
     """`--gate G99`（拼错）必须 exit 2：把核验关掉还报绿是 fail-open。"""
     spec, _ = _build_fixture(tmp_path)
@@ -175,6 +219,23 @@ def test_unknown_gate_id_is_unusable_not_green(tmp_path, capsys):
     assert checker.main(["--check", "--spec", str(spec), "--gate", "g3"]) == checker.EXIT_UNUSABLE
     out = capsys.readouterr().out
     assert "未知门 ID" in out
+
+
+def test_anchor_outside_every_citation_is_unusable(tmp_path, capsys, monkeypatch):
+    """锚点在文件里存在却落不进任何引用区间 → exit 2（锚点表与规范不同步）。
+
+    这条守的是「登记了却没人核」：若把它当漂移报，会给人一种"引用的行号不对"的
+    错觉；真实原因是锚点表写的位置已经不是规范引用的位置，必须先修表。
+    """
+    spec, _ = _build_fixture(tmp_path)
+    extra = ("G3", "D", r"^# synthetic dispatcher")
+    monkeypatch.setattr(checker, "GATE_ANCHORS", (*checker.GATE_ANCHORS, extra))
+
+    rc = checker.main(["--check", "--spec", str(spec), "--gate", "G3"])
+    out = capsys.readouterr().out
+    assert rc == checker.EXIT_UNUSABLE
+    assert "锚点登记与规范不同步" in out
+    assert "不在任何 G3 引用区间内" in out
 
 
 def test_gate_without_any_citation_is_unusable(tmp_path, capsys):

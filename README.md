@@ -249,7 +249,7 @@ If a transition tries to persist forbidden residue (for example stale `error` on
 规范里的 `文件:行号` 引用会随代码腐烂，所以有一条只读核验：
 
 ```bash
-python3 scripts/check_intake_spec_drift.py --check                # 六道硬门引用；一致 exit 0，漂移 exit 1
+python3 scripts/check_intake_spec_drift.py --check                # 六道门行上的全部引用（含反例列）；一致 exit 0，漂移 exit 1
 python3 scripts/check_intake_spec_drift.py --check --all-gates    # 连 G1/G2/G9–G12 与正文取证引用一起核
 python3 scripts/check_intake_spec_drift.py --check --gate G7      # 只核一门（门 ID 拼错会给 exit 2，不会打绿）
 ```
