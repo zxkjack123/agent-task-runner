@@ -44,9 +44,23 @@ _SAMPLE_LINES: dict[str, str] = {
     r'"preflight: 代码改动类任务的 in_scope 未包含 tests/': (
         '        lines = ["preflight: 代码改动类任务的 in_scope 未包含 tests/，且约束里没有可执行的核验手段。"]'
     ),
+    # G9 不在 PREFLIGHT_GATES 里，专门用来证明「默认模式覆盖的是一般门、不是六门子集」。
+    r"^def _resolve_project_dir": "def _resolve_project_dir(entry: dict, repo_root: str | None = None) -> str:",
+    r'_mark_workspace_precondition_failed\(conn, entry\["id"\]': (
+        '        _mark_workspace_precondition_failed(conn, entry["id"], reason)'
+    ),
+    # G4/G5/G8 的样例行：只为让 --preflight-only 用例能造出"六门齐全"的规范
+    # （该模式要求规范里六门都在，否则会按"找不到门的引用"报 exit 2）。
+    r"^    card = _load_queue_card\(conn, task_id\)": "    card = _load_queue_card(conn, task_id)",
+    r'"preflight: in_scope 为空': '        lines = ["preflight: in_scope 为空，无法派发。"]',
+    r"^        wide = _wide_scope_patterns\(card\)": "        wide = _wide_scope_patterns(card)",
+    r"^def _wide_scope_patterns": "def _wide_scope_patterns(card: dict) -> set[str]:",
 }
 
 SYNTHETIC_GATES: tuple[str, ...] = ("G3", "G6", "G7")
+
+# 默认模式覆盖性的专用门集合：六道 preflight 门齐全，另加不在其内的 G9。
+NON_PREFLIGHT_GATES: tuple[str, ...] = ("G3", "G4", "G5", "G6", "G7", "G8", "G9")
 
 
 def _load_module():
@@ -118,7 +132,8 @@ def _build_fixture(
 
 def test_sample_lines_cover_every_anchor_of_synthetic_gates():
     """合成夹具的样例行必须覆盖所选门的全部锚点，否则下面的用例是在空跑。"""
-    patterns = {pattern for gate, code, pattern in checker.GATE_ANCHORS if gate in SYNTHETIC_GATES and code == "D"}
+    used_gates = (*SYNTHETIC_GATES, *NON_PREFLIGHT_GATES)
+    patterns = {pattern for gate, code, pattern in checker.GATE_ANCHORS if gate in used_gates and code == "D"}
     assert patterns == set(_SAMPLE_LINES)
 
 
@@ -298,6 +313,80 @@ def test_script_is_read_only(tmp_path):
     checker.main(["--all-gates", "--spec", str(spec)])
 
     assert {p: p.read_bytes() for p in watched} == before
+
+
+
+# ── 默认覆盖范围（2026-12-03 修「默认子集=假绿」时补）──────────────────────
+
+
+def test_default_mode_covers_non_preflight_gates(tmp_path, capsys):
+    """默认 `--check` 必须核到非 preflight 门（G1/G2/G9–G12），不是只核 G3–G8。
+
+    守的缺陷：`main()` 曾在无 flag 时取 `gates=PREFLIGHT_GATES`，于是 G1/G2/G12 的
+    漂移在"规范引用一致"的绿灯下永远不出现——假绿的直接来源。
+    """
+    spec, spans = _build_fixture(tmp_path, gates=NON_PREFLIGHT_GATES)
+    start, end = spans["G9"][0]
+    width = end - start
+    wrong_start = end + 3
+    text = spec.read_text(encoding="utf-8")
+    spec.write_text(text.replace(f"D:{start}–{end}", f"D:{wrong_start}–{wrong_start + width}", 1), encoding="utf-8")
+
+    rc = checker.main(["--check", "--spec", str(spec)])
+    out = capsys.readouterr().out
+    assert rc == checker.EXIT_DRIFT, "默认模式没核到 G9：说明默认仍是六门子集"
+    assert f"规范 G9 条 → 代码 D:{wrong_start}–{wrong_start + width} 行已不含该符号" in out
+
+
+def test_preflight_only_keeps_the_old_subset_behavior(tmp_path, capsys):
+    """`--preflight-only` 只核 G3–G8：同一份错规范下它对 G9 的漂移不报，且 exit 0。
+
+    这条钉住"子集能力还在，只是不再是默认"——否则把默认改全量等于删了一个能力。
+    """
+    spec, spans = _build_fixture(tmp_path, gates=NON_PREFLIGHT_GATES)
+    start, end = spans["G9"][0]
+    width = end - start
+    text = spec.read_text(encoding="utf-8")
+    spec.write_text(text.replace(f"D:{start}–{end}", f"D:{end + 3}–{end + 3 + width}", 1), encoding="utf-8")
+
+    assert checker.main(["--check", "--preflight-only", "--spec", str(spec)]) == checker.EXIT_OK
+    out = capsys.readouterr().out
+    assert "规范引用一致" in out
+
+
+def test_all_gates_is_an_alias_of_the_default(tmp_path, capsys):
+    """`--all-gates` 与默认行为必须逐字等价（保留它只为不打断既有调用）。"""
+    spec, spans = _build_fixture(tmp_path, gates=NON_PREFLIGHT_GATES)
+    start, end = spans["G9"][0]
+    width = end - start
+    text = spec.read_text(encoding="utf-8")
+    spec.write_text(text.replace(f"D:{start}–{end}", f"D:{end + 3}–{end + 3 + width}", 1), encoding="utf-8")
+
+    rc_default = checker.main(["--check", "--spec", str(spec)])
+    out_default = capsys.readouterr().out
+    rc_alias = checker.main(["--check", "--all-gates", "--spec", str(spec)])
+    out_alias = capsys.readouterr().out
+    assert rc_default == rc_alias == checker.EXIT_DRIFT
+    assert out_default == out_alias
+
+
+def test_every_anchor_drifted_is_drift_not_unusable(tmp_path, capsys):
+    """锚点全都不在登记区间里 → exit 1（漂移），不是 exit 2（输入不可用）。
+
+    守的缺陷：`symbol_checked == 0` 曾被无条件判成"解析退化"，于是"这一门整体漂移"
+    被误报成"你命令用错了"，调用者会去改命令而不是改规范。
+    """
+    spec, spans = _build_fixture(tmp_path, gates=NON_PREFLIGHT_GATES)
+    text = spec.read_text(encoding="utf-8")
+    for start, end in spans["G9"]:
+        width = end - start
+        text = text.replace(f"D:{start}–{end}", f"D:{end + 3}–{end + 3 + width}", 1)
+    spec.write_text(text, encoding="utf-8")
+
+    rc = checker.main(["--check", "--gate", "G9", "--spec", str(spec)])
+    out = capsys.readouterr().out
+    assert rc == checker.EXIT_DRIFT, f"应判漂移而不是不可用，实际 {rc}；输出：{out}"
+    assert "空转" not in out
 
 
 # ── 真实夹具：真规范 + 真代码（干净检出上跳过）──────────────────────────────

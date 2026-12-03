@@ -20,17 +20,23 @@
   行号是唯一真源（从规范里解析），锚点表只记「谁应该在这个区间里」，不重复
   粘贴行号，否则同一事实存两处，改一处就静默失效。
 
-默认只核对 README 摘要所覆盖的六道 preflight 硬门（§1 的 R1–R6 = G3–G8），
+默认核对**全部引用**：G1–G12 的权威实现区间，以及门表之外正文散文里的取证引用；
 且**把门表那几行上的每一条 `文件:行号` 都做区间校验**（含拒因、真实反例卡号、
 一步修法列里的取证引用——它们同样会腐烂）。锚点配对只认「权威实现」列。
 
-`--all-gates` 才把 G1/G2/G9–G12 与**门表之外**正文散文里的取证引用一并算进来：
-`V:xxx` 这类散文引用随试点卡追加而移动，塞进默认门禁会让它天天报红，红久了
-就没人看。注意默认模式的覆盖面是「六道门行」，不是「全文」。
+为什么要这个默认（2026-12-03 修）：默认曾是"只核 README 摘要覆盖的六道
+preflight 硬门 G3–G8"，于是 G1/G2/G9–G12 的漂移在「规范引用一致」的绿灯下
+永远看不到——`--all-gates` 才报。这不是省时间，是把假绿当成了通过。
+
+`--preflight-only` 保留原子集能力（只核六道 preflight 硬门），供想要快速反馈
+的场合；`--all-gates` 仍可用，是默认行为的兼容别名。
+
+注意 `V:xxx` 这类散文引用随试点卡追加而移动（取证卡 append-only）。它们只做
+**区间边界**校验、不参与锚点配对，所以不会天天报红；反过来说，区间内换内容
+这类语义漂移对 V/R/W/X 是**查不出来**的，别把这里的绿灯当全语义覆盖。
 
 不做的事（写清楚，免得被当成已覆盖）：
 - 句子里 `B:403、415–478` 这种**续写**形态只继承前一个简称做区间校验，不参与锚点配对；
-- 默认模式只覆盖门表行，§0/§2–§7 散文里的引用要 `--all-gates` 才核；
 - 只校验「行号还在范围内 / 该行的锚点还在」，不校验引用与判据的语义是否匹配。
 
 脚本全程只读：不写工作区、不改规范、不碰网络、不启常驻进程。
@@ -38,14 +44,15 @@
 用法：
 
     python3 scripts/check_intake_spec_drift.py --check
-    python3 scripts/check_intake_spec_drift.py --check --all-gates
+    python3 scripts/check_intake_spec_drift.py --check --preflight-only
     python3 scripts/check_intake_spec_drift.py --check --gate G7
 
-`--gate` / `--all-gates` 会隐含 `--check`（照 README 抄一行命令就该真的核，
-而不是打印 usage 后 exit 0）。
+`--gate` / `--all-gates` / `--preflight-only` 会隐含 `--check`（照 README 抄一行
+命令就该真的核，而不是打印 usage 后 exit 0）。
 
 退出码：0 = 一致，1 = 有漂移，2 = 输入不可用（规范/目标文件/简称缺失、
-门 ID 拼错、请求的门在规范里查不到引用、或一条门引用都没核对到）。
+门 ID 拼错、请求的门在规范里查不到引用、或一条门引用都没核对到）。注意
+「某个门整体漂移」是 1 不是 2：解析链是通的，只是锚点全不在登记区间里。
 """
 
 from __future__ import annotations
@@ -398,7 +405,10 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
                     f"锚点登记与规范不同步：{gate} 的锚点 {pattern} 不在任何 {gate} 引用区间内（实际在 {where}）"
                 )
 
-    if not report.errors and report.symbol_checked == 0:
+    # 「空转」= 一条都没核对到、且也没报出任何漂移（门 ID 拼错、规范里查不到该门）。
+    # 若已经报出漂移，说明解析链是通的，只是锚点全都不在登记区间里——那是 EXIT_DRIFT，
+    # 不是 EXIT_UNUSABLE；把它判成"输入不可用"会让调用者以为命令用错了。
+    if not report.errors and report.symbol_checked == 0 and not report.findings:
         report.errors.append("一条门引用都没核对到（解析退化）：不把这种「空转」报成一致")
     return report
 
@@ -433,26 +443,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="只读核对 docs/atr-intake-spec.md 的 `文件:行号` 引用与代码是否一致"
     )
-    parser.add_argument("--check", action="store_true", help="核对模式：一致 exit 0，漂移 exit 1")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="核对模式：一致 exit 0，漂移 exit 1，输入不可用 exit 2（默认核对全量引用）",
+    )
     parser.add_argument("--spec", default=str(DEFAULT_SPEC), help="规范文件路径（默认 docs/atr-intake-spec.md）")
     parser.add_argument("--gate", action="append", default=None, help="只核对指定门（可重复，例如 --gate G7）")
     parser.add_argument(
         "--all-gates",
         action="store_true",
-        help="核对规范里全部引用（含 G1/G2/G9–G12 与正文散文的取证引用），默认只核对六道 preflight 硬门",
+        help="兼容别名，等价于默认行为（核对全部引用）；保留是为了不打断既有调用",
+    )
+    parser.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help="只核对六道 preflight 硬门（G3–G8），跳过 G1/G2/G9–G12 与正文散文的取证引用",
     )
     args = parser.parse_args(argv)
 
-    if not (args.check or args.gate or args.all_gates):
+    if not (args.check or args.gate or args.all_gates or args.preflight_only):
         parser.print_help()
         return EXIT_OK
 
     if args.gate:
         gates: tuple[str, ...] | None = tuple(args.gate)
-    elif args.all_gates:
-        gates = None
-    else:
+    elif args.preflight_only:
         gates = PREFLIGHT_GATES
+    else:
+        # 默认全量：README 与 --help 都把「加 --check」当作完整核对，
+        # 默认子集会让 G1/G2/G9–G12 的漂移在"一致"的绿灯下永远不被发现。
+        gates = None
 
     report = check(Path(args.spec), gates=gates)
     print(format_report(report))

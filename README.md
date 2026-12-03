@@ -249,10 +249,12 @@ If a transition tries to persist forbidden residue (for example stale `error` on
 规范里的 `文件:行号` 引用会随代码腐烂，所以有一条只读核验：
 
 ```bash
-python3 scripts/check_intake_spec_drift.py --check                # 六道门行上的全部引用（含反例列）；一致 exit 0，漂移 exit 1
-python3 scripts/check_intake_spec_drift.py --check --all-gates    # 连 G1/G2/G9–G12 与正文取证引用一起核
-python3 scripts/check_intake_spec_drift.py --check --gate G7      # 只核一门（门 ID 拼错会给 exit 2，不会打绿）
+python3 scripts/check_intake_spec_drift.py --check                   # 默认核全部引用（含 G1/G2/G9–G12 与正文取证）；一致 exit 0，漂移 exit 1
+python3 scripts/check_intake_spec_drift.py --check --preflight-only  # 只核六道 preflight 硬门 G3–G8；不覆盖 G1/G2/G9–G12
+python3 scripts/check_intake_spec_drift.py --check --gate G7         # 只核一门（门 ID 拼错给 exit 2，不会打绿）
 ```
+
+`--all-gates` 仍可用，是默认行为的兼容别名。
 
 它解析规范 §1 门表的「权威实现（文件:行号）」列，逐条核对区间是否仍含该门的特征符号；
 代码插入/删除行而规范行号没跟着改时会报 `规范 <门> 条 → 代码 <文件>:<起>–<止> 行已不含该符号 <符号>`。

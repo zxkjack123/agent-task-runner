@@ -33,8 +33,8 @@
 
 | 门 ID | 判据（可判定的一句话） | 权威实现（文件:行号） | 拒因文本前缀 | 真实反例卡号 | 一步修法 |
 |---|---|---|---|---|---|
-| G1 入队资格 | tags 含 auto/autonomous 且无 blocked/auto-agent/email/wechat。assignee 为空或为张小康/gw/zxkjack123。notes.strip() 长度≥30。status 为 todo/doing，五项同时成立 | B:3481–3514、3574–3585 | should_enqueue_task 返回 False，无统一拒因串 | 未核实资格拒绝的单卡 | 在 PM 校正资格。不可用删排除标签伪装需外发任务 |
-| G2 卡契约 | 卡是对象，task_id/goal 为非空字符串。in_scope 若非 null 必须是字符串列表，非空条目须路径形态、无换行且≤512字符 | B:403、415–478、3537–3546 | enqueue_task: refusing T-… — task card contract violation | T-2115（B:3533） | 将行为句移到 constraints，保留真实路径/glob |
+| G1 入队资格 | tags 含 auto/autonomous 且无 blocked/auto-agent/email/wechat。assignee 为空或为张小康/gw/zxkjack123。notes.strip() 长度≥30。status 为 todo/doing，五项同时成立 | B:3530–3563、3623–3634 | should_enqueue_task 返回 False，无统一拒因串 | 未核实资格拒绝的单卡 | 在 PM 校正资格。不可用删排除标签伪装需外发任务 |
+| G2 卡契约 | 卡是对象，task_id/goal 为非空字符串。in_scope 若非 null 必须是字符串列表，非空条目须路径形态、无换行且≤512字符 | B:403、415–478、3586–3595 | enqueue_task: refusing T-… — task card contract violation | T-2115（B:3533） | 将行为句移到 constraints，保留真实路径/glob |
 | G3 workspace 声明（R1） | notes 含跨仓库/cross-repo 或项目外路径时，tasks.workspace 非空或 notes 有 workspace 指令 | D:47–93、463–500 | preflight: 跨仓库任务缺少 workspace: 指令 | T-5347/T-5871，T-5485 为该修复试点背景（D:491–494） | 填任务实际仓根的绝对路径到 tasks.workspace |
 | G4 卡生成失败（R3） | constraints 不含“卡生成失败”或“fallback 卡未从 notes 解析” | D:502–508 | preflight: 卡生成失败（fallback/无 AC） | T-5477（D:502–503） | 根据真实任务重写 AC 并重新建卡，而非仅删告警 |
 | G5 scope 非空（R3） | 已加载卡的 in_scope 为真值，至少有一个实际改动目标 | D:504–510 | preflight: in_scope 为空 | T-5477 为 R3 背景，未证实单独触发空 scope | 列明产出与实现/测试文件 |
@@ -44,7 +44,7 @@
 | G9 workspace 可解析 | 按 tasks.workspace→notes 指令→项目 git location 找到目录且有 .git，否则不派 | D:911–964、719–725 | PRECONDITION-FAILED（具体正文见 B:2749–2787） | 未核实独立单卡。跨仓误落点背景 D:480–483 | 修正仓根及项目归属，不能回落当前 cwd |
 | G10 workspace 互斥 | 规范化 workspace 与其他 running 行不相同。未知 running workspace 保守视为占用 | D:971–1033、727–740 | blocked_workspace= | T-5871 被 T-5356/后续 T-5347 挡住（V:559、673） | 等占用结束，保持 queued。不另开第二派发器 |
 | G11 并发上限 | run_count(conn)<ATR_MAX_CONCURRENT 才选下一卡，环境变量默认值为1 | B:117。D:713–717 | 无拒因，当前 tick 不选卡 | 未核实超限单卡。T-5356 的外部并发误归因不是此门失效 | 等槽位。不得把提高上限当作同仓并行许可 |
-| G12 task_id 单飞 | 同 task_id 已有 queued/running/blocked_deps 行则不再入队 | B:3548–3570 | enqueue_task: T-… 已有活跃队列行 | #5511 实现背景，未核实重复运行卡号 | 复用/排查已有队列行，不通过新 UUID 重投 |
+| G12 task_id 单飞 | 同 task_id 已有 queued/running/blocked_deps 行则不再入队 | B:3597–3619 | enqueue_task: T-… 已有活跃队列行 | #5511 实现背景，未核实重复运行卡号 | 复用/排查已有队列行，不通过新 UUID 重投 |
 
 ### 每道门治的是什么病
 
