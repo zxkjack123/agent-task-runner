@@ -5,19 +5,19 @@
 `476` 是该文件的真实行号，不是估算位置）。代码一改，这些行号就开始腐烂，规范
 本身于是变成第二个误导源。本脚本把这个失效模式变成一条可执行的核验。
 
-判据（fail-closed：不猜、不模糊匹配）：
+判据（fail-closed：不猜、不模糊匹配、不允许"0 条也算一致"）：
 
 1. **引用可解析**：简称必须在规范 §0 的表格里登记，且目标文件可读。
 2. **行号在文件内**：`start >= 1`、`end >= start`、`end <= 文件行数`。
-3. **符号仍在区间内**（覆盖 `GATE_SYMBOLS` 登记过的门引用）：门表「权威实现」
-   一列给出的区间，必须仍含该门绑定的特征符号。代码插入/删除若干行而规范行号
-   没跟着改时，区间整体位移，这一条就会报。
+3. **锚点仍在区间内**：门表「权威实现」一列给出的区间里，必须仍有一行匹配该门
+   登记的锚点（`GATE_ANCHORS`）。锚点尽量写成定义行（`^def _scope_covers`）而不是
+   裸函数名，否则代码平移小于区间宽度时区间里仍能"命中"同名调用，门就空转了。
 
 分工写在这里当反例：
 
 - 只做区间校验抓不到「位移」——这是最常见的腐烂形态，也是本门存在的理由；
-- 「这一行该有什么」无法从规范正文机器推导，只能在本文件里按门登记符号。规范
-  行号是唯一真源（从规范里解析），符号表只记「谁应该在这个区间里」，不重复
+- 「这一行该有什么」无法从规范正文机器推导，只能在本文件里按门登记锚点。规范
+  行号是唯一真源（从规范里解析），锚点表只记「谁应该在这个区间里」，不重复
   粘贴行号，否则同一事实存两处，改一处就静默失效。
 
 默认只核对 README 摘要所覆盖的六道 preflight 硬门（§1 的 R1–R6 = G3–G8）。
@@ -25,7 +25,7 @@
 这类引用随试点卡追加而移动，塞进默认门禁会让它天天报红，红久了就没人看。
 
 不做的事（写清楚，免得被当成已覆盖）：句子里 `B:403、415–478` 这种**续写**
-形态只继承前一个简称做区间校验，不参与符号配对；测试文件自身不做行号校验。
+形态只继承前一个简称做区间校验，不参与锚点配对；测试文件自身不做行号校验。
 
 脚本全程只读：不写工作区、不改规范、不碰网络、不启常驻进程。
 
@@ -35,7 +35,11 @@
     python3 scripts/check_intake_spec_drift.py --check --all-gates
     python3 scripts/check_intake_spec_drift.py --check --gate G7
 
-退出码：0 = 一致，1 = 有漂移，2 = 输入不可用（规范/目标文件/简称缺失）。
+`--gate` / `--all-gates` 会隐含 `--check`（照 README 抄一行命令就该真的核，
+而不是打印 usage 后 exit 0）。
+
+退出码：0 = 一致，1 = 有漂移，2 = 输入不可用（规范/目标文件/简称缺失、
+门 ID 拼错、请求的门在规范里查不到引用、或一条门引用都没核对到）。
 """
 
 from __future__ import annotations
@@ -70,38 +74,56 @@ _CITATION_RE = re.compile(
 # 门表行：`| G3 workspace 声明（R1） | ... |`
 _GATE_ROW_RE = re.compile(r"^\|\s*(?P<gate>G\d+)\s")
 
-# 门引用应当含有的特征符号：(门 ID, 文件简称, 符号)。
+# 门引用应当含有的锚点：(门 ID, 文件简称, 行内正则)。
 #
-# 顺序即配对依据：门表「权威实现」列里第 N 个该简称的引用，对应这里第 N 条。
-# 取符号的标准是「与这门判据绑定的函数名/常量名」，且不要取 `return`、`)` 这类
-# 到处都有的碎片——错位区间里它照样命中，那等于空转。
-GATE_SYMBOLS: tuple[tuple[str, str, str], ...] = (
-    ("G1", "B", "_AUTO_EXCLUSION_TAGS"),  # B:3481–3514 tags/负责人/notes 资格
-    ("G1", "B", "_parse_tags"),  # B:3574–3585 tag 解析
-    ("G2", "B", "_MAX_IN_SCOPE_PATTERN_LENGTH"),  # B:403 512 字符上限
-    ("G2", "B", "validate_task_card_contract"),  # B:415–478 卡契约
-    ("G2", "B", "enqueue_task: refusing"),  # B:3537–3546 入队即 fail-closed
-    ("G3", "D", "_extract_repo_paths"),  # D:47–93 外部路径识别
-    ("G3", "D", "_task_workspace_column"),  # D:463–500 workspace 列口径
-    ("G4", "D", "_load_queue_card"),  # D:502–508 卡生成失败门
-    ("G5", "D", "_load_queue_card"),  # D:504–510 in_scope 非空门
-    ("G6", "D", "_ac_paths_outside_scope"),  # D:545–551 AC 路径越界门
-    ("G6", "D", "_scope_covers"),  # D:590–688 路径覆盖判定
-    ("G7", "D", "_r5_code_edit_targets"),  # D:191–319 代码改动目标判定
-    ("G7", "D", "_r5_target_exists"),  # D:331–379 目标存在性
-    ("G7", "D", "_r5_verification_blocked_message"),  # D:438–460 拒因文本
-    ("G7", "D", "_r5_alt_verification_diagnose"),  # D:515–533 替代核验诊断
-    ("G7", "D", "代码改动类任务的 in_scope 未包含 tests/"),  # D:447 真实拒因串
-    ("G8", "D", "_wide_scope_patterns"),  # D:535–543 门本体
-    ("G8", "D", "PM_DISPATCH_ROOT"),  # D:555–573 glob 展开预算
-    ("G9", "D", "_resolve_project_dir"),  # D:911–964 仓根解析
-    ("G9", "D", "_mark_workspace_precondition_failed"),  # D:719–725 前置失败
-    ("G10", "D", "_find_workspace_conflict"),  # D:971–1033 互斥判定
-    ("G10", "D", "blocked_workspace"),  # D:727–740 回 queued
-    ("G11", "B", "ATR_MAX_CONCURRENT"),  # B:117 并发上限默认值
-    ("G11", "D", "run_count"),  # D:713–717 选卡循环
-    ("G12", "B", "task_uuid"),  # B:3548–3570 task_id 级单飞
+# **配对规则**：锚点落在哪条引用的行区间里，就核对该条引用；一条引用可以登记
+# 多个锚点（多行门本体只登记最关键的那几行）。不做"第 N 条配对第 N 条"的隐式
+# 顺序假设——顺序错一位会得到看起来合理的误报/漏报。若某锚点在解析出的引用里
+# 一条都落不进去，报「锚点登记与规范不同步」而不是静默跳过。
+#
+# **锚点选择**：取定义行（`^def xxx`）或唯一字面串，且**在目标文件里唯一**；
+# 裸函数名在该门的区间里往往既有定义又有调用，代码平移几十行仍能命中，等于空转。
+# `tests/test_intake_spec_drift.py` 有一条用例断言这些正则在目标文件里唯一命中。
+GATE_ANCHORS: tuple[tuple[str, str, str], ...] = (
+    # G1 入队资格：排除标签集合 + tag 解析
+    ("G1", "B", r"^_AUTO_EXCLUSION_TAGS = "),
+    ("G1", "B", r"^def _parse_tags"),
+    # G2 卡契约：512 字符上限、路径形态判定、入队即 fail-closed
+    ("G2", "B", r"^_MAX_IN_SCOPE_PATTERN_LENGTH = 512"),
+    ("G2", "B", r"^def _is_path_shaped"),
+    ("G2", "B", r'"enqueue_task: refusing T-%s'),
+    # G3 workspace 声明：外部路径识别 + workspace 列口径
+    ("G3", "D", r"^def _extract_repo_paths"),
+    ("G3", "D", r"^def _task_workspace_column"),
+    # G4 卡生成失败 / G5 scope 非空：同一个加载点与空卡拒因
+    ("G4", "D", r"^    card = _load_queue_card\(conn, task_id\)"),
+    ("G5", "D", r'"preflight: in_scope 为空'),
+    # G6 AC 路径：拒因点 + 覆盖判定本体
+    ("G6", "D", r"_ac_paths_outside_scope\(card, repo_root\)"),
+    ("G6", "D", r"^def _scope_covers"),
+    # G7 测试/替代核验：目标判定、存在性、拒因、诊断、真实拒因串
+    ("G7", "D", r"^def _r5_is_code_scope"),
+    ("G7", "D", r"^def _r5_target_exists"),
+    ("G7", "D", r"^def _r5_verification_blocked_message"),
+    ("G7", "D", r"^\s+diag = _r5_alt_verification_diagnose"),
+    ("G7", "D", r'"preflight: 代码改动类任务的 in_scope 未包含 tests/'),
+    # G8 glob 体积：门本体调用点 + 预算实现
+    ("G8", "D", r"^        wide = _wide_scope_patterns\(card\)"),
+    ("G8", "D", r"^def _wide_scope_patterns"),
+    # G9 仓根可解析
+    ("G9", "D", r"^def _resolve_project_dir"),
+    ("G9", "D", r'_mark_workspace_precondition_failed\(conn, entry\["id"\]'),
+    # G10 workspace 互斥：路径规范化 + 回 queued
+    ("G10", "D", r"^def _normalize_ws"),
+    ("G10", "D", r'"blocked_workspace=\{blocker\}"'),
+    # G11 并发上限
+    ("G11", "B", r"^_MAX_CONCURRENT = "),
+    ("G11", "D", r"while run_count\(conn\) < _MAX_CONCURRENT"),
+    # G12 task_id 单飞
+    ("G12", "B", r'^    task_uuid = f"T-\{task_id\}'),
 )
+
+KNOWN_GATES: frozenset[str] = frozenset(gate for gate, _, _ in GATE_ANCHORS)
 
 
 @dataclass(frozen=True)
@@ -167,24 +189,42 @@ def parse_aliases(spec_text: str) -> dict[str, str]:
 
 
 def parse_citations(spec_text: str) -> list[Citation]:
-    """解析规范里全部引用；门表行标上门 ID，正文行 gate=None。
+    """解析规范里全部引用。
 
-    续写形态（`B:403、415–478` 的 `415–478`）继承同一行前一个简称，这样它至少
+    只把门表**「权威实现（文件:行号）」那一列**算作该门的引用（`gate` 有值）；
+    同一行其他列（拒因、真实反例卡号、一步修法）里的取证引用一律 `gate=None`，
+    只做区间校验。否则反例卡号列里的 `D:513–530` 会被当成门的权威实现去配锚点，
+    得到"看起来合理"的误报。
+
+    续写形态（`B:403、415–478` 的 `415–478`）继承同一格内前一个简称，这样它至少
     能做区间校验，不会被当成散落数字忽略掉。
     """
     out: list[Citation] = []
     for lineno, line in enumerate(spec_text.splitlines(), 1):
         gate = _GATE_ROW_RE.match(line)
-        gate_id = gate.group("gate") if gate else None
-        last_code: str | None = None
-        for m in _CITATION_RE.finditer(line):
-            code = m.group("code") or last_code
-            if code is None:
-                continue
-            start = int(m.group("start") or m.group("cstart"))
-            end = int(m.group("end") or m.group("cend") or start)
-            last_code = code
-            out.append(Citation(gate=gate_id, code=code, start=start, end=end, spec_line=lineno))
+        if gate:
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            # [0] 门 ID+名称、[1] 判据、[2] 权威实现、[3..] 拒因/反例/一步修法
+            for index, cell in enumerate(cells):
+                gate_id = gate.group("gate") if index == 2 else None
+                out.extend(_citations_in(cell, gate_id, lineno))
+        else:
+            out.extend(_citations_in(line, None, lineno))
+    return out
+
+
+def _citations_in(text: str, gate_id: str | None, lineno: int) -> list[Citation]:
+    """从一段文本里取出引用；续写形态沿用本段前一个简称。"""
+    out: list[Citation] = []
+    last_code: str | None = None
+    for m in _CITATION_RE.finditer(text):
+        code = m.group("code") or last_code
+        if code is None:
+            continue
+        start = int(m.group("start") or m.group("cstart"))
+        end = int(m.group("end") or m.group("cend") or start)
+        last_code = code
+        out.append(Citation(gate=gate_id, code=code, start=start, end=end, spec_line=lineno))
     return out
 
 
@@ -210,7 +250,21 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
         report.errors.append("规范 §0 证据索引表未解析到任何文件简称（D/B/V/X/R/W）")
         return report
 
+    if gates is not None:
+        unknown = sorted(set(gates) - KNOWN_GATES)
+        if unknown:
+            report.errors.append(
+                "未知门 ID：" + "、".join(unknown) + "（可用：" + "、".join(sorted(KNOWN_GATES)) + "）"
+            )
+
     report.citations = [c for c in parse_citations(spec_text) if gates is None or c.gate in gates]
+
+    if gates is not None:
+        # 请求了某门却在规范里一条引用都解析不到，说明门表格式变了或门 ID 拼错：
+        # 这是 fail-open，必须报，不能"0 条也算一致"。
+        missing = sorted(set(gates) - {c.gate for c in report.citations if c.gate})
+        if missing:
+            report.errors.append("规范门表里找不到这些门的引用：" + "、".join(missing))
 
     cache: dict[str, list[str] | None] = {}
     for code, raw in aliases.items():
@@ -232,38 +286,89 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
             continue
         report.mapped += 1
 
-    # 按「门 → 该门该简称的第 N 个引用」配对符号，行号全部来自规范本身。
+    # 锚点核对：每个锚点落到哪条引用里，就核对哪条引用（行号全部来自规范本身）。
+    #
+    # 按 (门, 简称) 分组处理，因为一条引用可能登记多个锚点（多行门本体只登记
+    # 最关键的那几行）：
+    #   · 某条引用一个锚点都没落进去 → 这条引用漂移（Finding，exit 1）；
+    #   · 某个锚点落不进任何引用，且该 (门, 简称) 下没有"无线可落"的引用可归咎
+    #     → 锚点表与规范不同步（error，exit 2），不静默跳过。
     by_gate: dict[str, list[Citation]] = {}
     for citation in report.citations:
         if citation.gate:
             by_gate.setdefault(citation.gate, []).append(citation)
 
-    consumed: dict[tuple[str, str], int] = {}
-    for gate, code, symbol in GATE_SYMBOLS:
+    groups: dict[tuple[str, str], list[str]] = {}
+    for gate, code, pattern in GATE_ANCHORS:
         if gates is not None and gate not in gates:
             continue
-        key = (gate, code)
-        ordinal = consumed.get(key, 0)
-        candidates = [c for c in by_gate.get(gate, []) if c.code == code]
-        if ordinal >= len(candidates):
-            report.errors.append(f"符号登记与规范不同步：{gate} 的 {code} 引用不足（第 {ordinal + 1} 条缺失）")
-            continue
-        citation = candidates[ordinal]
-        consumed[key] = ordinal + 1
+        groups.setdefault((gate, code), []).append(pattern)
+
+    for (gate, code), patterns in sorted(groups.items()):
         lines = cache.get(code)
         if lines is None:
             continue
-        span = lines[citation.start - 1 : citation.end] if citation.end <= len(lines) else []
-        report.symbol_checked += 1
-        if any(symbol in line for line in span):
+        citations = [c for c in by_gate.get(gate, []) if c.code == code]
+        if not citations:
+            if gate in {c.gate for c in report.citations if c.gate}:
+                # 门在规范里存在，却没有这个简称的引用：锚点表与规范不同步
+                report.errors.append(f"锚点登记与规范不同步：{gate} 在规范门表里没有 {code} 引用")
+            # 该门在规范里整行都没有时，交给上面的"请求的门查不到引用"报错；
+            # --all-gates 模式按"规范里出现的门"为准，不替规范补门
             continue
-        hits = [i + 1 for i, line in enumerate(lines) if symbol in line]
-        if hits:
-            detail = "该符号仅在 " + "、".join(f"{code}:{h}" for h in hits[:3]) + " 出现：代码位移后规范行号未同步"
-        else:
-            detail = "该符号在整个文件里都不存在：门的判据可能被改名或删除"
-        report.findings.append(Finding(citation, "symbol", symbol=symbol, detail=detail))
 
+        def _hits(pattern: str) -> list[int]:
+            regex = re.compile(pattern)
+            return [i + 1 for i, line in enumerate(lines) if regex.search(line)]
+
+        located = {pattern: _hits(pattern) for pattern in patterns}
+        covered: set[tuple[int, int]] = set()
+        leftovers: list[str] = []
+        for pattern, hits in located.items():
+            owners = [c for c in citations if any(c.start <= h <= c.end for h in hits)]
+            if owners:
+                covered.update((c.start, c.end) for c in owners)
+            else:
+                leftovers.append(pattern)
+
+        uncovered = [c for c in citations if (c.start, c.end) not in covered]
+        report.symbol_checked += len(covered)
+        for citation in uncovered:
+            # 报「离这条引用最近」的那个锚点，而不是永远报第一条：否则两条引用
+            # 同时漂移时，后一条会被安上前一条的符号，输出看起来合理但是错的。
+            def _gap(pattern: str) -> tuple[int, int]:
+                """排序键：整个文件都找不到的锚点排最前（那是"判据没了"的强信号），
+                其余按离这条引用的行距排序。"""
+                hits = located[pattern]
+                if not hits:
+                    return (0, 0)
+                distance = min(
+                    0 if citation.start <= h <= citation.end else min(abs(h - citation.start), abs(h - citation.end))
+                    for h in hits
+                )
+                return (1, distance)
+
+            symbol = min(patterns, key=_gap)
+            hits = located[symbol]
+            here = "、".join(f"{code}:{h}" for h in hits[:3]) if hits else "整份文件的任何位置都不存在"
+            report.findings.append(
+                Finding(
+                    citation,
+                    "symbol",
+                    symbol=symbol,
+                    detail=f"该区间已不含登记锚点；{code} 里该锚点出现在 {here}",
+                )
+            )
+        if leftovers and not uncovered:
+            for pattern in leftovers:
+                hits = located[pattern]
+                where = "、".join(f"{code}:{h}" for h in hits[:3]) or "整份文件里都不存在"
+                report.errors.append(
+                    f"锚点登记与规范不同步：{gate} 的锚点 {pattern} 不在任何 {gate} 引用区间内（实际在 {where}）"
+                )
+
+    if not report.errors and report.symbol_checked == 0:
+        report.errors.append("一条门引用都没核对到（解析退化）：不把这种「空转」报成一致")
     return report
 
 
@@ -280,7 +385,7 @@ def format_report(report: Report) -> str:
             if finding.detail:
                 lines.append(f"      {finding.detail}")
         lines.append("  → 以代码为准，逐条更新 docs/atr-intake-spec.md 的行号后再让 `--check` 归零。")
-    else:
+    elif not report.errors:
         sizes = "、".join(f"{code} {size} 行" for code, size in sorted(report.file_sizes.items()))
         lines.append(
             f"规范引用一致：门引用 {report.symbol_checked} 条、行号区间 {report.mapped} 条（{sizes}）。"
@@ -302,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not args.check:
+    if not (args.check or args.gate or args.all_gates):
         parser.print_help()
         return EXIT_OK
 
