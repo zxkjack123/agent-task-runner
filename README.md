@@ -210,7 +210,7 @@ The two flags are mutually exclusive; the outer loop propagates the effective se
 
 ATR 桥接（`python -m loop_kit run`）与 PM 队列之间由以下可靠性机制兜底：
 
-- **preflight 门**：派发前确定性登记质量门，拦截跨仓库/缺 `workspace:` 指令等不满足派发条件的任务
+- **preflight 门**：派发前确定性登记质量门，拦截跨仓库/缺 `workspace:` 指令等不满足派发条件的任务（[`docs/atr-intake-spec.md`](docs/atr-intake-spec.md) §1 逐门带 `文件:行号` 出处；摘要见下节）
 - **dsh 构建 pin + 启动自检**：`loop_kit.dispatch.DSH_TARGET_BUILD` 显式钉住 dsh 构建（只读探针 `/home/gw/bin/dsh`），进程启动即打印实际版本与 profile；漂移时 stderr 输出 `dsh version mismatch` 并中止 dsh 通道（`python3 src/loop_kit/dispatch.py --dsh-selfcheck [--expect <ver>]`，矩阵见 [`docs/dsh-build-compatibility.md`](docs/dsh-build-compatibility.md)）
 - **no-change 证据门控**：worker 无改动时仅凭跨 run 历史证据才判定为成功（见上节）
 - **失败三分类**：outcome 按 transient / deterministic / infrastructure 三分类，transient 重试优先、deterministic/infrastructure 证据优先
@@ -226,6 +226,36 @@ Transition stale-key policy is explicit and validated before `state.json` persis
 | `reviewer_changes_required` (retry) | `outcome`, `failed_at`, `error`, `head_sha`, `round_details` | `round_details` (and explicit `head_sha` carry-forward for next-round contract continuity) | `outcome`, `failed_at`, `error` |
 
 If a transition tries to persist forbidden residue (for example stale `error` on a retry), the transition is rejected with a state error before any write.
+
+#### preflight 门：六道硬门摘要
+
+完整规范见 [`docs/atr-intake-spec.md`](docs/atr-intake-spec.md) §1「闸门表（规范核心）」。该节共 12 门
+（G1–G12），其中**由代码确定性执行的 preflight 硬门是 6 道（源码记作 R1/R3/R4/R5/R6，R3 覆盖 G4 与 G5）**，
+即 G3–G8；其余 6 门是入队资格、卡契约、仓根可解析、workspace 互斥、并发上限与 task_id 单飞，
+判据在 bridge 与队列侧。实际判定顺序为 **G3→G4→G5→G7→G8→G6**，不是编号顺序；第一次返回的拒因不等于全部问题。
+
+| 门 | 治什么 | 一步修法 |
+|---|---|---|
+| **G3** workspace 声明（R1） | notes 含跨仓库信号或项目外路径，却没有 workspace 声明 → 拦截 | 把任务仓根的绝对路径填进 `tasks.workspace`（不是往 notes 里补一句） |
+| **G4** 卡生成失败（R3） | constraints 里带「卡生成失败/fallback 卡未从 notes 解析」→ 拦截 | 按真实任务重写 AC 并重新建卡，而不是只删告警 |
+| **G5** scope 非空（R3） | 已加载卡的 `in_scope` 为空 → 拦截 | 列明产出文件与实现/测试文件 |
+| **G7** 测试/替代核验（R5） | 有代码改动目标，但 scope 不含 tests、又没写「不得新建测试」、也没有可执行的替代核验 → 拦截 | 补对应 `tests/` 路径；确有理由时明写禁令或仓内已存在的核验命令 |
+| **G8** glob 体积（R6） | `in_scope` 里含 `*` 的模式展开超过 1500 个命中 → 拦截 | 收窄为具体文件或目录，改逐文件列举 |
+| **G6** AC 路径（R4） | AC 里正则提取到的路径没被 `in_scope` 覆盖 → 拦截 | 把确需改动/核验的路径补进 scope，或删掉无关 AC |
+
+判据优先级：**代码实现 > 规范文档 > README**。三者冲突时以代码为准，并须同步修规范；
+本表只是摘要，不构成判据来源。
+
+规范里的 `文件:行号` 引用会随代码腐烂，所以有一条只读核验：
+
+```bash
+python3 scripts/check_intake_spec_drift.py --check       # 六道硬门引用；一致 exit 0，漂移 exit 1
+python3 scripts/check_intake_spec_drift.py --all-gates   # 连 G1/G2/G9–G12 与正文取证引用一起核
+```
+
+它解析规范 §1 门表的「权威实现（文件:行号）」列，逐条核对区间是否仍含该门的特征符号；
+代码插入/删除行而规范行号没跟着改时会报 `规范 <门> 条 → 代码 <文件>:<起>–<止> 行已不含该符号 <符号>`。
+规范变更流程是先改实现与测试、再逐条更新规范行号与真实反例，README 最后同步。
 
 ### Session Management
 
