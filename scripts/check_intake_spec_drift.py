@@ -31,12 +31,14 @@ preflight 硬门 G3–G8"，于是 G1/G2/G9–G12 的漂移在「规范引用一
 `--preflight-only` 保留原子集能力（只核六道 preflight 硬门），供想要快速反馈
 的场合；`--all-gates` 仍可用，是默认行为的兼容别名。
 
-注意 `V:xxx` 这类散文引用随试点卡追加而移动（取证卡 append-only）。它们只做
-**区间边界**校验、不参与锚点配对，所以不会天天报红；反过来说，区间内换内容
-这类语义漂移对 V/R/W/X 是**查不出来**的，别把这里的绿灯当全语义覆盖。
+散文引用紧跟 `<!-- anchor: JSON -->`，字段 text 是唯一整行字面锚点，offset 是
+锚点相对引用起点的偏移，width 是原始 end-start。独立于门表配对，精确检查位置
+与宽度，避免宽区间内锚点仍在导致假绿。锚点本身不证明句子语义正确；区间内部
+非锚点内容变化也不能全量识别。无法加锚点须显式 `<!-- no-anchor: 理由 -->`，
+输出 WARN；无标记不是豁免。三字段不是另一套绝对行号，平移后只更新引用区间。
 
 不做的事（写清楚，免得被当成已覆盖）：
-- 句子里 `B:403、415–478` 这种**续写**形态只继承前一个简称做区间校验，不参与锚点配对；
+- 续写形态继承前一个简称，每个区间均须有独立 inline 锚点，包括门表权威列；
 - 只校验「行号还在范围内 / 该行的锚点还在」，不校验引用与判据的语义是否匹配。
 
 脚本全程只读：不写工作区、不改规范、不碰网络、不启常驻进程。
@@ -58,6 +60,7 @@ preflight 硬门 G3–G8"，于是 G1/G2/G9–G12 的漂移在「规范引用一
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from dataclasses import dataclass, field
@@ -155,6 +158,8 @@ class Citation:
     end: int
     spec_line: int
     authoritative: bool = False
+    anchor: str | None = None
+    exemption: str | None = None
 
     @property
     def label(self) -> str:
@@ -194,6 +199,9 @@ class Report:
     citations: list[Citation] = field(default_factory=list)
     mapped: int = 0
     symbol_checked: int = 0
+    prose_checked: int = 0
+    gate_inline_checked: int = 0
+    warnings: list[str] = field(default_factory=list)
     anchors_skipped: int = 0
     files_checked: dict[str, str] = field(default_factory=dict)
     file_sizes: dict[str, int] = field(default_factory=dict)
@@ -237,7 +245,8 @@ def _citations_in(text: str, gate_id: str | None, lineno: int, *, authoritative:
     """从一段文本里取出引用；续写形态沿用本段前一个简称。"""
     out: list[Citation] = []
     last_code: str | None = None
-    for m in _CITATION_RE.finditer(text):
+    visible = re.sub(r"<!--.*?-->", lambda m: " " * len(m[0]), text)
+    for m in _CITATION_RE.finditer(visible):
         code = m.group("code") or last_code
         if code is None:
             continue
@@ -252,6 +261,8 @@ def _citations_in(text: str, gate_id: str | None, lineno: int, *, authoritative:
                 end=end,
                 spec_line=lineno,
                 authoritative=authoritative,
+                anchor=(a.group(1) if (a := re.match(r"<!-- anchor: (.*?) -->", text[m.end():])) else None),
+                exemption=(e.group(1) if (e := re.match(r"<!-- no-anchor: (.+?) -->", text[m.end():])) else None),
             )
         )
     return out
@@ -291,7 +302,11 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
     if not spec_path.is_file():
         report.errors.append(f"规范文件不存在：{spec_path}")
         return report
-    spec_text = spec_path.read_text(encoding="utf-8")
+    try:
+        spec_text = spec_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        report.errors.append(f"规范不可读：{exc}")
+        return report
     aliases = parse_aliases(spec_text)
     if not aliases:
         report.errors.append("规范 §0 证据索引表未解析到任何文件简称（D/B/V/X/R/W）")
@@ -305,6 +320,16 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
             )
 
     report.citations = [c for c in parse_citations(spec_text) if gates is None or c.gate in gates]
+    for lineno, line in enumerate(spec_text.splitlines(), 1):
+        row = _GATE_ROW_RE.match(line)
+        if gates is not None and (not row or row.group("gate") not in gates):
+            continue
+        visible = re.sub(r"<!--.*?-->", lambda m: " " * len(m[0]), line)
+        for token in re.finditer(r"(?<![A-Za-z_])[DVBXRW]:", visible):
+            citation_match = _CITATION_RE.match(visible, token.start())
+            if (citation_match is None or
+                    re.match(r"\s*[–-]", visible[citation_match.end():])):
+                report.errors.append(f"规范第 {lineno} 行引用解析失败：{visible[token.start():token.start()+30]}")
 
     if gates is not None:
         # 请求了某门却在规范里一条引用都解析不到，说明门表格式变了或门 ID 拼错：
@@ -316,7 +341,10 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
     cache: dict[str, list[str] | None] = {}
     for code, raw in aliases.items():
         target = _resolve_path(raw, spec_path)
-        cache[code] = _load_lines(target) if target.is_file() else None
+        try:
+            cache[code] = _load_lines(target)
+        except (OSError, UnicodeError):
+            cache[code] = None
         if cache[code] is None:
             report.errors.append(f"简称 {code} 指向的文件不可读：{raw}")
         else:
@@ -332,6 +360,37 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
             report.findings.append(Finding(citation, "range", detail=f"该文件共 {len(lines)} 行"))
             continue
         report.mapped += 1
+        if citation.exemption:
+            if citation.gate:
+                report.findings.append(Finding(citation, "anchor", detail="门表引用不得豁免 inline 锚点"))
+                continue
+            report.warnings.append(f"规范第 {citation.spec_line} 行 {citation.where} 豁免：{citation.exemption}")
+            continue
+        if citation.anchor is None:
+            report.findings.append(Finding(citation, "anchor", detail="缺少散文锚点；须补 anchor 或显式 no-anchor 理由"))
+            continue
+        try:
+            anchor = json.loads(citation.anchor)
+            if (set(anchor) != {"text", "offset", "width"}
+                    or not isinstance(anchor["text"], str) or not anchor["text"]
+                    or type(anchor["offset"]) is not int
+                    or type(anchor["width"]) is not int or anchor["width"] < 0):
+                raise ValueError("非法锚点字段")
+        except (ValueError, TypeError) as exc:
+            report.errors.append(f"规范第 {citation.spec_line} 行散文锚点解析失败：{exc}")
+            continue
+        hits = _pattern_hits(lines, "^" + re.escape(anchor["text"]) + "$")
+        if len(hits) != 1:
+            report.findings.append(Finding(citation, "anchor", detail=f"散文锚点须唯一命中，实际 {len(hits)} 处"))
+            continue
+        if (hits[0] != citation.start + anchor["offset"]
+                or citation.end - citation.start != anchor["width"]):
+            report.findings.append(Finding(citation, "anchor", detail=f"散文锚点位置/宽度漂移；实际锚点行 {hits[0]}，偏移 {anchor['offset']}，原宽度 {anchor['width']}"))
+            continue
+        if not citation.authoritative:
+            report.prose_checked += 1
+        if citation.gate:
+            report.gate_inline_checked += 1
 
     # 锚点核对：每个锚点落到哪条引用里，就核对哪条引用（行号全部来自规范本身）。
     #
@@ -374,6 +433,9 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
         covered: set[tuple[int, int]] = set()
         leftovers: list[str] = []
         for pattern, hits in located.items():
+            if len(hits) > 1:
+                report.errors.append(f"{gate} 锚点不唯一：{pattern} 命中 {len(hits)} 处")
+                continue
             owners = [c for c in citations if any(c.start <= h <= c.end for h in hits)]
             if owners:
                 covered.update((c.start, c.end) for c in owners)
@@ -436,6 +498,9 @@ def format_report(report: Report) -> str:
         lines.append(
             f"规范引用一致：门引用 {report.symbol_checked} 条、行号区间 {report.mapped} 条（{sizes}{skipped}）。"
         )
+    lines.extend(f"WARN：{warning}" for warning in report.warnings)
+    lines.append(f"散文锚点核对 {report.prose_checked} 条；显式豁免 {len(report.warnings)} 条。")
+    lines.append(f"门表锚点核对 {report.gate_inline_checked} 条（与散文计数中的门表非权威列重叠，不可相加）。")
     return "\n".join(lines)
 
 

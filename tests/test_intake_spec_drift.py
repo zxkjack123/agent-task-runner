@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -77,6 +78,89 @@ def _load_module():
 checker = _load_module()
 
 
+@_requires_real_fixtures
+@pytest.mark.parametrize("gate,old,wrong", [
+    ("G1", "B:3549–3582", "B:3530–3563"),
+    ("G3", "D:47–93", "D:46–92"),
+    ("G7", "D:515–533", "D:514–532"),
+    ("G8", "D:535–536", "D:534–535"),
+])
+def test_real_gate_inline_old_range(tmp_path, capsys, gate, old, wrong):
+    text = SPEC_PATH.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    index = next(i for i, line in enumerate(lines) if line.startswith(f"| {gate} "))
+    old_token = old if old in lines[index] else "、" + old.split(":", 1)[1]
+    wrong_token = wrong if old_token == old else "、" + wrong.split(":", 1)[1]
+    assert old_token in lines[index]
+    lines[index] = lines[index].replace(old_token, wrong_token, 1)
+    spec = tmp_path / "wrong-gate.md"
+    spec.write_text("\n".join(lines), encoding="utf-8")
+    assert checker.main(["--check", "--spec", str(spec)]) == 1
+    out = capsys.readouterr().out
+    assert f"规范 {gate} 条 → 代码 {wrong} 行" in out
+    assert "位置/宽度漂移" in out
+
+
+@pytest.mark.parametrize("kind", ["missing", "duplicate", "width", "exempt"])
+def test_gate_inline_guards(tmp_path, capsys, kind):
+    spec, _ = _build_fixture(tmp_path, gates=("G3",))
+    marker = '<!-- anchor: {"text":"# synthetic bridge","offset":0,"width":0} -->'
+    if kind == "missing":
+        marker = ""
+    elif kind == "exempt":
+        marker = '<!-- no-anchor: 不允许门表豁免 -->'
+    elif kind == "width":
+        marker = marker.replace('"width":0', '"width":1')
+    elif kind == "duplicate":
+        (tmp_path / "bridge.py").write_text("# synthetic bridge\n# synthetic bridge\n", encoding="utf-8")
+    text = spec.read_text(encoding="utf-8").replace("| 判据文字 |", f"| 判据文字 | B:1{marker}、", 1)
+    spec.write_text(text, encoding="utf-8")
+    assert checker.main(["--check", "--spec", str(spec)]) == 1
+    out = capsys.readouterr().out
+    assert "规范 G3 条 → 代码 B:1 行" in out
+    assert {"missing": "缺少散文锚点", "duplicate": "须唯一命中", "width": "位置/宽度漂移", "exempt": "不得豁免"}[kind] in out
+
+
+def test_prose_old_line_is_rejected(tmp_path, capsys):
+    spec, _ = _build_fixture(tmp_path)
+    with spec.open("a", encoding="utf-8") as stream:
+        stream.write('\n正文 B:1<!-- anchor: {"text":"# synthetic bridge","offset":0,"width":0} -->\n')
+    assert checker.main(["--check", "--spec", str(spec)]) == 0
+    text = spec.read_text(encoding="utf-8").replace("正文 B:1", "正文 B:2")
+    (tmp_path / "bridge.py").write_text("# synthetic bridge\n# padding\n", encoding="utf-8")
+    spec.write_text(text, encoding="utf-8")
+    assert checker.main(["--check", "--spec", str(spec)]) == 1
+    assert "正文" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", ["missing", "duplicate", "width", "invalid"])
+def test_prose_fail_closed(tmp_path, capsys, kind):
+    spec, _ = _build_fixture(tmp_path)
+    marker = '<!-- anchor: {"text":"# synthetic bridge","offset":0,"width":0} -->'
+    if kind == "missing":
+        marker = ""
+    elif kind == "invalid":
+        marker = '<!-- anchor: broken -->'
+    elif kind == "width":
+        marker = marker.replace('"width":0', '"width":1')
+    elif kind == "duplicate":
+        (tmp_path / "bridge.py").write_text("# synthetic bridge\n# synthetic bridge\n", encoding="utf-8")
+    with spec.open("a", encoding="utf-8") as stream:
+        stream.write(f"\n正文 B:1{marker}\n")
+    assert checker.main(["--check", "--spec", str(spec)]) == (2 if kind == "invalid" else 1)
+    out = capsys.readouterr().out
+    assert {"missing": "缺少散文锚点", "duplicate": "须唯一命中", "width": "位置/宽度漂移", "invalid": "解析失败"}[kind] in out
+
+
+@pytest.mark.parametrize("citation", ["B:oops", "B:1–oops"])
+def test_malformed_prose_reference_fails_closed(tmp_path, capsys, citation):
+    spec, _ = _build_fixture(tmp_path)
+    with spec.open("a", encoding="utf-8") as stream:
+        stream.write(f"\n正文 {citation}\n")
+    assert checker.main(["--check", "--spec", str(spec)]) == 2
+    assert "引用解析失败" in capsys.readouterr().out
+
+
 def _build_fixture(
     tmp_path: Path,
     gates: tuple[str, ...] = SYNTHETIC_GATES,
@@ -103,8 +187,13 @@ def _build_fixture(
 
     rows = []
     for gate in gates:
-        cites = "、".join(f"D:{start}–{end}" for start, end in spans[gate])
-        rows.append(f"| {gate} 合成门 | 判据文字 | {cites} | 无统一拒因串 | 未核实（D:1–2） | 一步修法 |")
+        cites = "、".join(
+            f'D:{start}–{end}<!-- anchor: ' + json.dumps(
+                {"text": dispatcher_lines[start - 1], "offset": 0, "width": end - start}
+            ).replace("|", r"\u007c") + " -->" for start, end in spans[gate]
+        )
+        evidence = '<!-- anchor: {"text":"# synthetic dispatcher","offset":0,"width":1} -->'
+        rows.append(f"| {gate} 合成门 | 判据文字 | {cites} | 无统一拒因串 | 未核实（D:1–2{evidence}） | 一步修法 |")
     spec_text = "\n".join(
         [
             "## 0 适用范围与版本",
@@ -196,8 +285,8 @@ def test_out_of_range_in_non_authoritative_column_is_drift(tmp_path, capsys):
     lines = spec.read_text(encoding="utf-8").splitlines()
     # 只改 G6 那一行：三行门表都带同一个反例引用，按行定位免得不小心改到别的门
     target = next(i for i, line in enumerate(lines) if line.startswith("| G6"))
-    assert "未核实（D:1–2）" in lines[target]
-    lines[target] = lines[target].replace("未核实（D:1–2）", "未核实（D:9999–10001）", 1)
+    assert "未核实（D:1–2<!-- anchor:" in lines[target]
+    lines[target] = lines[target].replace("D:1–2<!--", "D:9999–10001<!--", 1)
     spec.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     rc = checker.main(["--check", "--spec", str(spec), "--gate", "G6"])
