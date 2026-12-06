@@ -205,6 +205,7 @@ class Report:
     anchors_skipped: int = 0
     files_checked: dict[str, str] = field(default_factory=dict)
     file_sizes: dict[str, int] = field(default_factory=dict)
+    literal_fallbacks: list[str] = field(default_factory=list)
 
 
 def parse_aliases(spec_text: str) -> dict[str, str]:
@@ -283,6 +284,31 @@ def _pattern_hits(lines: list[str], pattern: str) -> list[int]:
     return [i + 1 for i, line in enumerate(lines) if regex.search(line)]
 
 
+def _structural_hits(lines: list[str], anchor_id: str) -> list[int]:
+    """Resolve a stable structural anchor (rather than prose text).
+
+    Supported IDs deliberately describe syntax, not line wording: ``def:name``,
+    ``class:name`` and ``assign:name``.  ``token:value`` is an explicit
+    identifier for a stable token appearing on a line.
+    """
+    kind, sep, value = anchor_id.partition(":")
+    if not sep or not value:
+        return []
+    if kind == "def":
+        pattern = rf"^\s*(?:async\s+)?def\s+{re.escape(value)}\s*\("
+    elif kind == "class":
+        pattern = rf"^\s*class\s+{re.escape(value)}\b"
+    elif kind == "assign":
+        # 只认模块级赋值（顶格）：函数体里的同名局部变量会命中多处，
+        # 让 `assign:` 失去唯一性，退化成"随便一行都能满足"。
+        pattern = rf"^{re.escape(value)}\s*(?::[^=]|=(?!=))"
+    elif kind == "token":
+        pattern = rf"\b{re.escape(value)}\b"
+    else:
+        return []
+    return _pattern_hits(lines, pattern)
+
+
 def _anchor_gap(citation: Citation, hits: list[int]) -> tuple[int, int]:
     """排序键：整份文件都找不到的锚点排最前（"判据没了"的强信号），
     其余按离这条引用的行距排序。"""
@@ -320,6 +346,15 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
             )
 
     report.citations = [c for c in parse_citations(spec_text) if gates is None or c.gate in gates]
+    # A marker is parsed only when it immediately follows one citation.  Keep
+    # this invariant explicit: a line containing one marker after multiple
+    # citations is malformed and must not silently share that marker.
+    for lineno, line in enumerate(spec_text.splitlines(), 1):
+        markers = list(re.finditer(r"<!--\s*(?:anchor|no-anchor):", line))
+        if len(markers) > 1:
+            before = re.sub(r"<!--.*?-->", "", line)
+            if len(list(_CITATION_RE.finditer(before))) < len(markers):
+                report.errors.append(f"锚点一一性违规：规范第 {lineno} 行存在未唯一跟随引用的锚点注释")
     for lineno, line in enumerate(spec_text.splitlines(), 1):
         row = _GATE_ROW_RE.match(line)
         if gates is not None and (not row or row.group("gate") not in gates):
@@ -371,15 +406,23 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
             continue
         try:
             anchor = json.loads(citation.anchor)
-            if (set(anchor) != {"text", "offset", "width"}
-                    or not isinstance(anchor["text"], str) or not anchor["text"]
+            keys = set(anchor)
+            if (keys not in ({"text", "offset", "width"}, {"id", "offset", "width"})
+                    or ("text" in anchor and (not isinstance(anchor["text"], str) or not anchor["text"]))
+                    or ("id" in anchor and (not isinstance(anchor["id"], str) or not anchor["id"]))
                     or type(anchor["offset"]) is not int
                     or type(anchor["width"]) is not int or anchor["width"] < 0):
                 raise ValueError("非法锚点字段")
         except (ValueError, TypeError) as exc:
             report.errors.append(f"规范第 {citation.spec_line} 行散文锚点解析失败：{exc}")
             continue
-        hits = _pattern_hits(lines, "^" + re.escape(anchor["text"]) + "$")
+        if "id" in anchor:
+            hits = _structural_hits(lines, anchor["id"])
+        else:
+            hits = _pattern_hits(lines, "^" + re.escape(anchor["text"]) + "$")
+            report.literal_fallbacks.append(
+                f"第 {citation.spec_line} 行 {citation.where} | 字面锚无法结构化（保留 text，措辞变更仍会告警）"
+            )
         if len(hits) != 1:
             report.findings.append(Finding(citation, "anchor", detail=f"散文锚点须唯一命中，实际 {len(hits)} 处"))
             continue
