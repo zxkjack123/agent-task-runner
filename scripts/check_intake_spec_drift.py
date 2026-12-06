@@ -31,8 +31,10 @@ preflight 硬门 G3–G8"，于是 G1/G2/G9–G12 的漂移在「规范引用一
 `--preflight-only` 保留原子集能力（只核六道 preflight 硬门），供想要快速反馈
 的场合；`--all-gates` 仍可用，是默认行为的兼容别名。
 
-散文引用紧跟 `<!-- anchor: JSON -->`，字段 text 是唯一整行字面锚点，offset 是
-锚点相对引用起点的偏移，width 是原始 end-start。独立于门表配对，精确检查位置
+散文引用紧跟 `<!-- anchor: JSON -->`，锚点二选一：`id` 是结构锚（`def:名称` /
+`class:名称` / `assign:名称`，其中 `assign:` 只认模块级顶格赋值），`text` 是唯一
+整行字面锚点（兼容旧规范，命中记入 `literal_fallbacks`）；offset 是锚点相对引用
+起点的偏移，width 是原始 end-start。独立于门表配对，精确检查位置
 与宽度，避免宽区间内锚点仍在导致假绿。锚点本身不证明句子语义正确；区间内部
 非锚点内容变化也不能全量识别。无法加锚点须显式 `<!-- no-anchor: 理由 -->`，
 输出 WARN；无标记不是豁免。三字段不是另一套绝对行号，平移后只更新引用区间。
@@ -544,6 +546,7 @@ def format_report(report: Report) -> str:
     lines.extend(f"WARN：{warning}" for warning in report.warnings)
     lines.append(f"散文锚点核对 {report.prose_checked} 条；显式豁免 {len(report.warnings)} 条。")
     lines.append(f"门表锚点核对 {report.gate_inline_checked} 条（与散文计数中的门表非权威列重叠，不可相加）。")
+    lines.append(f"字面锚点 {len(report.literal_fallbacks)} 条（checker 无法结构化，措辞变更仍会告警）。")
     return "\n".join(lines)
 
 

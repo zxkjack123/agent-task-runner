@@ -387,6 +387,23 @@ def test_gate_and_all_gates_imply_check(tmp_path, capsys):
     assert "规范引用一致" in capsys.readouterr().out
 
 
+def test_structural_assign_anchor_is_module_level_only():
+    """`assign:` 只认顶格赋值：缩进的函数体/类体同名赋值不得命中。"""
+    lines = ["TOP = 1", "def f():", "    TOP = 2", "class C:", "    TOP = 3"]
+    assert checker._structural_hits(lines, "assign:TOP") == [1]
+
+
+def test_literal_fallback_count_is_reported(tmp_path, capsys):
+    """字面锚（`text`）的条数必须在输出里出现，不能只在 Report 里存着。
+
+    夹具：G3/G6/G7 共 9 条权威 D 锚 + 3 条非权威取证锚，全部是 text 字面锚。
+    """
+    spec, _ = _build_fixture(tmp_path)
+    assert checker.main(["--check", "--spec", str(spec)]) == checker.EXIT_OK
+    out = capsys.readouterr().out
+    assert "字面锚点 12 条" in out
+
+
 def test_cli_without_any_mode_prints_help(capsys):
     assert checker.main([]) == checker.EXIT_OK
     assert "只读核对" in capsys.readouterr().out
