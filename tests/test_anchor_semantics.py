@@ -1,12 +1,17 @@
 """锚点机制的语义自检：结构锚是否真的减噪，以及它有没有把门放松。
 
-期望值由规格给定（本文件里的 ``parametrize`` 表就是规格），**不由被测实现推出**，
-因此不构成镜像断言。
+期望值由规格给定（下面每个用例名后的数字就是规格里写死的预期退出码），
+**不由被测实现推出**，因此不构成镜像断言。
 
-背景（PM #6255）：`docs/atr-intake-spec.md` 的散文锚点原先全部是整行字面文本。
-代码行只要改了措辞（改个参数名、补个类型注解），锚点就红，但引用的行号其实没错——
-这种假红多了，门就会被关掉。结构锚（`def:` / `class:` / `assign:`）把"措辞"从判据里
-剔除，只留语法身份。代价是必须证明它没有顺手把"位置/唯一性"一起放松，本文件管这一面。
+背景（PM #6255/#6311）：`docs/atr-intake-spec.md` 的散文锚点原先全部是整行字面
+文本。代码行只要改了措辞（改个参数名、补个类型注解），锚点就红，但引用的行号其实
+没错——这种假红多了，门就会被关掉。结构锚（`def:` / `class:` / `assign:`）把
+"措辞"从判据里剔除，只留语法身份。代价是必须证明它没有顺手把"位置/唯一性"一起
+放松，本文件管这一面。
+
+14 个用例覆盖规格要求的全部情形：改签名假红/结构锚放行、插入行致引用失效仍红、
+函数改名仍红、同名重复仍红、offset/width 写错仍红、函数体局部同名不干扰、同文本
+子串不干扰、未知 id 种类不放行。
 """
 
 from __future__ import annotations
@@ -14,8 +19,6 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 CHECKER = REPO / "scripts" / "check_intake_spec_drift.py"
@@ -89,34 +92,96 @@ def _check(tmp_path: Path, **kw) -> int:
     return proc.returncode
 
 
-@pytest.mark.parametrize(
-    ("name", "kwargs", "expected"),
-    [
-        # 门不误报：什么都没变时必须绿
-        ("字面锚 · 未变", {"anchor": LITERAL_ANCHOR}, 0),
-        ("结构锚 · 未变", {}, 0),
-        # 减噪收益：只改措辞、行号不变时，字面锚假红而结构锚放行
-        ("字面锚 · 只改签名", {"signature": SIG_RENAMED, "anchor": LITERAL_ANCHOR}, 1),
-        ("结构锚 · 只改签名", {"signature": SIG_RENAMED}, 0),
-        # 不变松：引用真的失效时必须红
-        ("结构锚 · 插入5行但引用没更新", {"gap_after_gate": 5, "cite_line": 4}, 1),
-        ("字面锚 · 插入5行但引用没更新", {"gap_after_gate": 5, "cite_line": 4, "anchor": LITERAL_ANCHOR}, 1),
-        ("结构锚 · 函数被改名", {"signature": "def _bar(a: int) -> int:"}, 1),
-        ("结构锚 · 同名重复不唯一", {"duplicate": True}, 1),
-        ("结构锚 · offset 写错", {"offset": 2}, 1),
-        ("结构锚 · width 写错", {"width": 3}, 1),
-        # 模块级口径：局部同名变量不得让锚点变成非唯一
-        ("结构锚 · 函数体有同名局部", {"local_shadow": True}, 0),
-        ("结构锚 · 改签名+局部同名", {"signature": SIG_RENAMED, "local_shadow": True}, 0),
-        # 整行匹配：同文本作为子串出现在别处，不得让字面锚变成非唯一
-        ("字面锚 · 别处有同文本子串", {"anchor": LITERAL_ANCHOR, "substring_twin": True}, 0),
-        # 未知 ID 种类不得退化成"任意一行都算命中"（引用在第 1 行时才会暴露）
-        (
-            "未知 id 种类 · 引用在第1行",
-            {"anchor": '{"id": "nosuch:foo", "offset": 0, "width": 1}', "cite_line": 1},
-            1,
-        ),
-    ],
-)
-def test_anchor_semantics(tmp_path: Path, name: str, kwargs: dict, expected: int) -> None:
-    assert _check(tmp_path, **kwargs) == expected, name
+# ── 门不误报：什么都没变时必须绿 ────────────────────────────────────────────
+
+
+def test_literal_anchor_unchanged_is_green(tmp_path: Path) -> None:
+    """规格预期：字面锚、未改签名 → 0。"""
+    assert _check(tmp_path, anchor=LITERAL_ANCHOR) == 0
+
+
+def test_structural_anchor_unchanged_is_green(tmp_path: Path) -> None:
+    """规格预期：结构锚、未改签名 → 0。"""
+    assert _check(tmp_path) == 0
+
+
+# ── 减噪收益：只改措辞、行号不变时，字面锚假红而结构锚放行 ─────────────────
+
+
+def test_literal_anchor_signature_change_is_false_red(tmp_path: Path) -> None:
+    """规格预期：字面锚、只改签名 → 1（字面锚无法区分措辞与位置）。"""
+    assert _check(tmp_path, signature=SIG_RENAMED, anchor=LITERAL_ANCHOR) == 1
+
+
+def test_structural_anchor_signature_change_is_allowed(tmp_path: Path) -> None:
+    """规格预期：结构锚、只改签名 → 0（结构锚不该因措辞变化而红）。"""
+    assert _check(tmp_path, signature=SIG_RENAMED) == 0
+
+
+# ── 不变松：引用真的失效时必须红 ────────────────────────────────────────────
+
+
+def test_structural_anchor_insertion_without_reference_update_is_red(tmp_path: Path) -> None:
+    """规格预期：结构锚、插入 5 行但引用没更新 → 1（位置仍须严格核对）。"""
+    assert _check(tmp_path, gap_after_gate=5, cite_line=4) == 1
+
+
+def test_literal_anchor_insertion_without_reference_update_is_red(tmp_path: Path) -> None:
+    """规格预期：字面锚、插入 5 行但引用没更新 → 1。"""
+    assert _check(tmp_path, gap_after_gate=5, cite_line=4, anchor=LITERAL_ANCHOR) == 1
+
+
+def test_structural_anchor_function_renamed_is_red(tmp_path: Path) -> None:
+    """规格预期：结构锚、函数被改名 → 1（语法身份消失）。"""
+    assert _check(tmp_path, signature="def _bar(a: int) -> int:") == 1
+
+
+def test_structural_anchor_duplicate_name_is_red(tmp_path: Path) -> None:
+    """规格预期：结构锚、同名定义重复 → 1（唯一性仍是硬判据）。"""
+    assert _check(tmp_path, duplicate=True) == 1
+
+
+def test_structural_anchor_wrong_offset_is_red(tmp_path: Path) -> None:
+    """规格预期：结构锚、offset 写错 → 1。"""
+    assert _check(tmp_path, offset=2) == 1
+
+
+def test_structural_anchor_wrong_width_is_red(tmp_path: Path) -> None:
+    """规格预期：结构锚、width 写错 → 1。"""
+    assert _check(tmp_path, width=3) == 1
+
+
+# ── 模块级口径：局部同名变量不得让锚点变成非唯一 ────────────────────────────
+
+
+def test_structural_anchor_local_shadow_does_not_interfere(tmp_path: Path) -> None:
+    """规格预期：函数体有同名局部赋值 → 0（assign 只认模块级）。"""
+    assert _check(tmp_path, local_shadow=True) == 0
+
+
+def test_structural_anchor_signature_change_with_local_shadow_is_allowed(tmp_path: Path) -> None:
+    """规格预期：改签名 + 局部同名 → 0。"""
+    assert _check(tmp_path, signature=SIG_RENAMED, local_shadow=True) == 0
+
+
+# ── 整行匹配：同文本作为子串出现在别处，不得让锚点变成非唯一 ────────────────
+
+
+def test_literal_anchor_substring_twin_does_not_interfere(tmp_path: Path) -> None:
+    """规格预期：字面锚、别处有同文本子串 → 0（锚点是整行匹配）。"""
+    assert _check(tmp_path, anchor=LITERAL_ANCHOR, substring_twin=True) == 0
+
+
+# ── 未知 ID 种类不得退化成"任意一行都算命中" ────────────────────────────────
+
+
+def test_unknown_anchor_id_kind_is_not_green(tmp_path: Path) -> None:
+    """规格预期：未知 id 种类、引用在第 1 行 → 1（不得放行）。"""
+    assert (
+        _check(
+            tmp_path,
+            anchor='{"id": "nosuch:foo", "offset": 0, "width": 1}',
+            cite_line=1,
+        )
+        == 1
+    )
