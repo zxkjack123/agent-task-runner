@@ -141,6 +141,7 @@ PM 元数据（tags/status/assignee/notes/workspace/dependencies）与 task_card
 - 错误：`python3 /other/repo/check_foo.py --check`、`python3 ~/opt/foo/check_foo.py --check`、含 `../` 的目标。R5 不认（D:343–358<!-- anchor: {"text": "    target = str(target or \"\").strip()", "offset": 0, "width": 15} -->）。
 - 错误：`rm -rf build && pip install -e . && pytest`。有副作用、全量运行且非单命令（B:235–238<!-- anchor: {"text": "- **只读、可安全重跑**：不得 `rm`、不得 `git push`、不得 `pip install`、不得启动长驻服务、不得写库或改动工作区状态。下游以 shlex 逐 token 执行（shell=False），命令必须是单条，不含管道、`&&`、重定向。", "offset": 0, "width": 3} -->）。
 - expected_output 只填已知确定锚，否则 `""`。timeout_sec 为整数秒，模板默认300，不是整个任务总预算（B:239<!-- anchor: {"text": "- expected_output 只在命令输出里有确定字面锚时才填（如 `\"1 passed\"`），否则给 `\"\"`；timeout_sec 给整数秒（默认 300）。", "offset": 0, "width": 0} -->）。
+- **禁令：`expected_output` 不得是裸计数**（`52 passed`、`826 passed`、`N tests`）。**理由（2026-12-06 事故，T-6311）**：卡里钉了 `"expected_output": "52 passed"`，而该任务本身要补两条测试——做完后输出变成 `54 passed`、命令 `exit=0`，却被字面锚判成验收失败。**判据**：只要 `expected_output` 能匹配 `^\s*\d+\s+passed\s*$` 一律视为缺陷卡。**正确写法二选一**：① `""`（交给 `exit` 码判定，最稳，推荐）；② 写不随数量变化的不变式，如 `"0 failed"`、`"no failures"`。同理禁用 `\d+ tests? collected`、`\d+ passed, \d+ skipped` 这类含计数的整串锚。
 - `py_compile` 在 B:237<!-- anchor: {"text": "- 正例：`\".venv/bin/python -m pytest tests/test_check_x.py -q\"`（in_scope 含 tests/test_check_x.py）、`\"python3 scripts/check_x.py --check\"`（in_scope 含 scripts/check_x.py）、`\".venv/bin/python -m py_compile src/foo/bar.py\"`（in_scope 含该文件）。", "offset": 0, "width": 0} --> 被列为 verification 示例，但 B:228<!-- anchor: {"text": "- **给出可执行的核验手段**。in_scope 含代码改动时，verification 或 constraints 必须给出一个能真正区分「做完」与「没做」的命令。**只有符号存在性的命令不算核验**：`grep -c \"<符号>\" >= N`、`python3 -m json.tool <文件>`、`test -f <路径>`、`py_compile` 这类只能证明「文件在/语法对」，不能证明「行为对」，一律视为无核验手段。", "offset": 0, "width": 0} --> 明确不算行为核验。它不得独立满足代码任务的验收充分性。
 - `null` 合法不等于可派：有代码改动且无 tests/禁令/合格 constraints 核验仍会被 G7 拒绝。
 
@@ -216,6 +217,8 @@ T-5483 blocked_deps 是依赖未解除的样本，不能靠重复入队解决（
 - [ ] G10：该仓没有正在执行的 ATR/外部 agent 冲突。同仓等待而非重复启动。
 - [ ] G11：全局并发槽位可用。不可用时接受排队，不宣称执行失败。
 - [ ] G12：同 task_id 无活跃重复队列。依赖与现有结果已回读。
+- [ ] G13：**宿主的 DSH build pin 与实际引擎一致，或该漂移被显式登记为免检**。判据：`python3 -m loop_kit doctor` 的 `target_build` 行；不一致时 stderr 每轮都会带 `WARNING: dsh version mismatch`（实测出现在 4 个失败样本的 stderr 首行）。处置二选一——① 把 `ATR_DSH_EXPECTED_BUILD` 设为当前 `DSH_VERSION`（rc.3）；② 若刻意为兼容性验证保留旧 pin，写进下面的免检清单并在派件 notes 引用。**为什么进派前清单**：该告警**不改变退出码**（实测 `rc=0` 的成功轮同样带它），所以它不是失败原因；但每个失败的 stderr 都被它顶到第一行，复盘时会把真因挤到很后面——这是"信号被噪声淹没"，不是"信号不存在"。
+- [ ] 另见 `### verification` 的**裸计数禁令**：`expected_output` 写成 `"52 passed"` 会让"任务本身补了测试"反被判失败（T-6311）。
 
 ### 带注释完整模板
 
@@ -313,7 +316,7 @@ PM 管业务状态，ATR 管执行循环与质量证据，DSH 不复制 ATR 调�
 ### 接单前与开始
 
 1. DSH/登记者查 PM 卡、同 task_id 活跃行、workspace 占用及依赖。通过前述清单后交给既有 ATR 入口。
-2. 入队产生 task_uuid 与 loop_dir，队列初始 queued。UUID 不是任务身份，也不是完成凭证（B:3626–3638<!-- anchor: {"text": "    task_uuid = f\"T-{task_id}-{uuid.uuid4().hex[:8]}\"", "offset": 0, "width": 12} -->）。
+2. 入队产生 task_uuid 与 loop_dir，队列初始 queued。UUID 不是任务身份，也不是完成凭证（B:3687–3699<!-- anchor: {"text": "    task_uuid = f\"T-{task_id}-{uuid.uuid4().hex[:8]}\"", "offset": 0, "width": 12} -->）。
 3. dispatch_atr 写卡和 workspace_path、初始化运行文件后启动进程。派发器记录 worker_pid/workspace（B:1575–1684<!-- anchor: {"id": "def:_mark_atr_started", "offset": 0, "width": 109} -->。D:759–765<!-- anchor: {"text": "        proc = dispatch_atr(entry, project_dir)", "offset": 0, "width": 6} -->）。
 4. **当前缺口**：该开始路径没有把 PM tasks.status 自动改 doing，也没有 ATR-START notes 块。queue running 不能代称 PM doing。
 5. **未实现提案**：开始时由唯一 bridge 写幂等 ATR-START，包含 task_id、task_uuid、workspace、loop_dir、开始时间、PID。仅在任务仍可接单时更新 doing。
