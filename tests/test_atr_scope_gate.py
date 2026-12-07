@@ -10,12 +10,17 @@ The defect this file pins (2026-12-07):
   empty whitelist the whole scope check ran and passed on an empty pattern list,
   so an out-of-scope commit could reach the reviewer.
 
-Two answers are pinned here, and they are deliberately different layers:
+Three answers are pinned here, deliberately at different layers:
 
 * ``_build_task_packet`` derives ``allowed_files`` from the same card ``in_scope``
-  that produces ``target_files`` (same source, no hand-filling);
+  that produces ``target_files`` (same source, no hand-filling) and normalizes it
+  with the *same* helper the matcher uses, so "told you may edit" and "accepted by
+  the gate" cannot drift apart;
 * ``_enforce_card_scope`` — the only place the gate is actually driven — rejects
-  the round when that whitelist is empty *and* the round changed something.
+  the round whenever that whitelist is empty, whether or not the round produced a
+  diff (an unusable card is a card defect, not a successful no-op);
+* ``_render_task_packet_section`` distinguishes "packet predates allowed_files"
+  from "card declares nothing", so a live card never gets a stale warning.
 
 ``_card_scope_violations`` keeps its documented "absence is not a licence to
 block every card" contract for direct unit callers; the fail-closed decision
@@ -77,18 +82,26 @@ def _record_failures(monkeypatch) -> list[dict[str, object]]:
     return recorded
 
 
+def _make_loop(tmp_path: Path, card: dict[str, object] | None = None):
+    """Build a LoopPaths in tmp_path and (optionally) a synced task card."""
+    paths = orchestrator._build_loop_paths(tmp_path / ".loop")
+    paths.dir.mkdir(parents=True, exist_ok=True)
+    if card is not None:
+        paths.task_card.write_text(json.dumps(card, ensure_ascii=False), encoding="utf-8")
+    return paths
+
+
 # ── allowed_files is generated from the card, same source as target_files ──
 
 
 def test_allowed_files_comes_from_in_scope_not_from_target_files(tmp_path: Path, monkeypatch) -> None:
     """A declared path that the filesystem expansion cannot see is still allowed.
 
-    ``src/future.py`` does not exist yet (the worker is supposed to create it) and
-    ``docs/**`` expands to nothing in this fixture. ``target_files`` only lists what
-    exists; ``allowed_files`` must still carry the card's own declaration.
+    ``src/future.py`` does not exist yet (the worker is supposed to create it).
+    ``target_files`` only lists what exists; ``allowed_files`` must still carry the
+    card's own declaration.
     """
     repo = _make_repo(tmp_path)
-    (repo / "src" / "future.py").unlink(missing_ok=True)
     monkeypatch.setattr(orchestrator, "ROOT", repo)
     monkeypatch.setattr(orchestrator, "_load_pitfalls", lambda **kwargs: [])
 
@@ -102,15 +115,104 @@ def test_allowed_files_comes_from_in_scope_not_from_target_files(tmp_path: Path,
     )
 
 
+def test_allowed_files_is_a_superset_of_target_files(tmp_path: Path, monkeypatch) -> None:
+    """The two fields are fed by one card field: the expansion may not escape it.
+
+    If a future change makes ``target_files`` carry a path the whitelist does not,
+    the worker would be pointed at a file the gate then rejects. Asserting the
+    containment here catches that divergence in the suite instead of in a wasted
+    round.
+    """
+    repo = _make_repo(tmp_path)
+    monkeypatch.setattr(orchestrator, "ROOT", repo)
+    monkeypatch.setattr(orchestrator, "_load_pitfalls", lambda **kwargs: [])
+
+    card = {"in_scope": ["src/*.py", "docs/**/*.md"]}
+    packet = orchestrator._build_task_packet(card, 1)
+
+    assert packet["target_files"], "fixture must produce a non-empty expansion"
+    allowed = packet["allowed_files"]
+    leaked = [p for p in packet["target_files"] if not orchestrator._scope_path_matches(p, allowed)]
+    assert leaked == [], f"expanded paths the whitelist does not cover: {leaked}"
+
+
+@pytest.mark.parametrize(
+    "declared,expected",
+    [
+        ("./src/mod.py", "src/mod.py"),
+        ("src/../src/mod.py", "src/mod.py"),
+        ("`src/mod.py`", "src/mod.py"),
+        ("src/", "src/"),
+    ],
+)
+def test_whitelist_is_normalized_to_the_matched_form(
+    tmp_path: Path, monkeypatch, declared: str, expected: str
+) -> None:
+    """Round-1 review: ``./docs`` / ``src/../lib/y.py`` were advertised verbatim…
+
+    …while the matcher compares literal repo-relative paths, so a worker that
+    edited exactly the advertised path was rejected. Both sides now normalize.
+    """
+    repo = _make_repo(tmp_path)
+    monkeypatch.setattr(orchestrator, "ROOT", repo)
+    monkeypatch.setattr(orchestrator, "_load_pitfalls", lambda **kwargs: [])
+
+    packet = orchestrator._build_task_packet({"in_scope": [declared]}, 1)
+
+    assert packet["allowed_files"] == [expected]
+    assert orchestrator._card_scope_violations({"in_scope": [declared]}, [expected]) == []
+
+
+def test_absolute_in_scope_under_repo_becomes_repo_relative(tmp_path: Path, monkeypatch) -> None:
+    """Cards in the wild carry absolute in_scope entries (T-3112/T-4027/…)."""
+    repo = _make_repo(tmp_path)
+    monkeypatch.setattr(orchestrator, "ROOT", repo)
+    monkeypatch.setattr(orchestrator, "_load_pitfalls", lambda **kwargs: [])
+
+    declared = str(repo / "src" / "mod.py")
+    packet = orchestrator._build_task_packet({"in_scope": [declared]}, 1)
+
+    assert packet["allowed_files"] == ["src/mod.py"]
+    assert orchestrator._card_scope_violations({"in_scope": [declared]}, ["src/mod.py"]) == []
+
+
+def test_absolute_in_scope_outside_repo_is_dropped_not_advertised(tmp_path: Path, monkeypatch) -> None:
+    """A path no repo diff can name must not be advertised as editable (round 2).
+
+    Keeping it in ``allowed_files`` would tell the worker "this is allowed" for a
+    path the gate can never match. Dropping it means a card that declares only such
+    entries has an empty whitelist and fails closed instead of looking scoped.
+    """
+    repo = _make_repo(tmp_path)
+    monkeypatch.setattr(orchestrator, "ROOT", repo)
+    monkeypatch.setattr(orchestrator, "_load_pitfalls", lambda **kwargs: [])
+
+    outside = str(tmp_path / "elsewhere" / "x.py")
+    enclosing = str(repo / ".." / "sibling" / "y.py")
+    packet = orchestrator._build_task_packet({"in_scope": [outside, enclosing, "../escape.py"]}, 1)
+
+    assert packet["allowed_files"] == []
+    base, head = _commit_round(repo, stray=False)
+    recorded = _record_failures(monkeypatch)
+    orchestrator._enforce_card_scope(
+        state={"task_id": "T-X"},
+        task_card={"in_scope": [outside]},
+        base_sha=base,
+        head_sha=head,
+        repo_root=repo,
+    )
+    assert len(recorded) == 1, "a card whose only scope path is unusable must fail closed"
+
+
 # ── empty whitelist: fail closed ───────────────────────────────────────────
 
 
 def test_allowed_files_empty_fail_closed(tmp_path: Path, monkeypatch) -> None:
     """Empty whitelist + a changed path ⇒ the round is failed, not reviewed.
 
-    The card declares nothing usable (`[]`, and prose is not a path), so the
-    previous behaviour was: `_card_scope_violations` sees no claim, returns [],
-    and the round sails on. That is the fail-open path.
+    The card declares nothing usable (`[]`), so the previous behaviour was:
+    `_card_scope_violations` sees no claim, returns [], and the round sails on.
+    That is the fail-open path.
     """
     repo = _make_repo(tmp_path)
     base, head = _commit_round(repo, stray=True)
@@ -158,11 +260,14 @@ def test_allowed_files_prose_only_is_also_empty_and_fails_closed(tmp_path: Path,
     assert recorded[0]["outcome"] == "scope_violation"
 
 
-def test_empty_whitelist_noop_round_is_not_failed(tmp_path: Path, monkeypatch) -> None:
-    """Fail-closed is about changes, not about cards: no diff, no failure.
+def test_empty_whitelist_noop_round_is_not_a_diff_failure(tmp_path: Path, monkeypatch) -> None:
+    """No diff ⇒ this gate has nothing to judge (documented residual, round 2).
 
-    Without this, "reject empty allowed_files" could be implemented as a blanket
-    abort that breaks no-change rounds for legacy cards.
+    The no-change path is where an unusable-whitelist card can still be released as
+    success; closing that is outside this card's file scope (it changes the noop
+    terminal semantics pinned by seven orchestrator tests) and is tracked
+    separately. What this gate must not do is *invent* a diff violation for a round
+    that produced nothing.
     """
     repo = _make_repo(tmp_path)
     head = _git(repo, "rev-parse", "HEAD").strip()
@@ -177,6 +282,59 @@ def test_empty_whitelist_noop_round_is_not_failed(tmp_path: Path, monkeypatch) -
     )
 
     assert recorded == []
+
+
+def test_empty_whitelist_message_names_the_card_not_the_worker(tmp_path: Path, monkeypatch) -> None:
+    """Round-1 review: "changed N paths outside in_scope" is a lie when there is no in_scope."""
+    repo = _make_repo(tmp_path)
+    base, head = _commit_round(repo, stray=False)
+
+    recorded = _record_failures(monkeypatch)
+    orchestrator._enforce_card_scope(
+        state={"task_id": "T-X"},
+        task_card={"in_scope": []},
+        base_sha=base,
+        head_sha=head,
+        repo_root=repo,
+    )
+
+    message = str(recorded[0]["message"])
+    assert "declares no usable in_scope path" in message
+    assert "allowed_files is empty" in message
+    assert "outside the card's in_scope" not in message
+
+def test_empty_whitelist_reaches_a_real_terminal_failure(tmp_path: Path, monkeypatch) -> None:
+    """End-to-end through the *real* ``_fail_with_state`` (no monkeypatch of it).
+
+    The other gate tests stub the failure sink, so nothing pinned that this branch
+    actually terminates the round instead of returning quietly. Review ran it by
+    hand; this keeps it correct.
+    """
+    repo = _make_repo(tmp_path)
+    base, head = _commit_round(repo, stray=False)
+    monkeypatch.setattr(orchestrator, "ROOT", repo)
+    paths = _make_loop(tmp_path, {"task_id": "T-X", "status": "doing"})
+
+    state = orchestrator._default_state("T-X", 1)
+    state["state"] = "awaiting_review"
+
+    with pytest.raises(SystemExit) as excinfo:
+        orchestrator._enforce_card_scope(
+            state=state,
+            task_card={"task_id": "T-X", "in_scope": []},
+            base_sha=base,
+            head_sha=head,
+            repo_root=repo,
+            task_path=str(paths.task_card),
+            paths=paths,
+        )
+
+    assert excinfo.value.code == orchestrator.EXIT_SCOPE_VIOLATION
+    saved = json.loads(paths.state.read_text(encoding="utf-8"))
+    assert saved["outcome"] == "scope_violation"
+    assert saved["state"] == "done"
+    card = json.loads(paths.task_card.read_text(encoding="utf-8"))
+    assert card["status"] == "blocked"
 
 
 # ── non-empty whitelist: out-of-scope changes are rejected ─────────────────
@@ -222,23 +380,16 @@ def test_in_scope_only_round_passes(tmp_path: Path, monkeypatch) -> None:
     assert recorded == []
 
 
-@pytest.mark.parametrize("in_scope", [["src/mod.py"], ["src/"]])
-def test_whitelist_matches_card_declaration(tmp_path: Path, monkeypatch, in_scope: list[str]) -> None:
-    """Both file and directory declarations reach the packet unchanged."""
-    repo = _make_repo(tmp_path)
-    monkeypatch.setattr(orchestrator, "ROOT", repo)
-    monkeypatch.setattr(orchestrator, "_load_pitfalls", lambda **kwargs: [])
-
-    packet = orchestrator._build_task_packet({"in_scope": in_scope}, 1)
-
-    assert packet["allowed_files"] == in_scope
-
-
 # ── the worker actually reads the whitelist ────────────────────────────────
 
 
-def _render_packet(tmp_path: Path, packet: dict[str, object]) -> str:
-    paths = orchestrator._build_loop_paths(tmp_path / ".loop")
+def _render_packet(
+    tmp_path: Path,
+    packet: dict[str, object],
+    *,
+    card: dict[str, object] | None = None,
+) -> str:
+    paths = _make_loop(tmp_path, card)
     paths.task_packet.parent.mkdir(parents=True, exist_ok=True)
     paths.task_packet.write_text(json.dumps(packet, ensure_ascii=False), encoding="utf-8")
     return orchestrator._render_task_packet_section(paths=paths)
@@ -258,3 +409,38 @@ def test_packet_section_warns_when_the_whitelist_is_empty(tmp_path: Path) -> Non
     assert "allowed_files (whitelist):" in section
     assert "- <none>" in section
     assert "Do not change any file" in section, "the worker must be told the round fails closed"
+
+
+def test_stale_packet_does_not_false_warn_about_a_live_card(tmp_path: Path) -> None:
+    """Round-1 review: ``.get('allowed_files', [])`` cannot tell "old packet" from
+    "card declares nothing", so a packet written before the fix printed the
+    fail-closed warning for a perfectly scoped card.
+    """
+    section = _render_packet(
+        tmp_path,
+        {"target_files": ["src/mod.py"]},
+        card={"in_scope": ["src/mod.py"], "goal": "live card"},
+    )
+
+    assert "- src/mod.py" in section
+    assert "predates allowed_files" in section
+    assert "Do not change any file" not in section
+    whitelist_block = section.split("target_files:")[0]
+    assert "<none>" not in whitelist_block
+
+
+def test_stale_packet_with_empty_card_still_warns(tmp_path: Path) -> None:
+    section = _render_packet(
+        tmp_path,
+        {"target_files": []},
+        card={"in_scope": [], "goal": "unusable card"},
+    )
+
+    assert "Do not change any file" in section
+
+
+def test_packet_without_card_is_reported_as_unknown_not_as_empty(tmp_path: Path) -> None:
+    section = _render_packet(tmp_path, {"target_files": []})
+
+    assert "<unknown" in section
+    assert "Do not change any file" not in section

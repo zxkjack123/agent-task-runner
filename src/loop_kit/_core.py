@@ -7625,8 +7625,60 @@ def _resolve_context_files_safe(context_files: list[str], root: Path) -> list[Pa
     return out
 
 
+def _normalize_scope_pattern(pattern: str) -> str:
+    """Normalize one ``in_scope`` entry into the form the scope gate matches.
+
+    T-6349 review: the whitelist advertised to the worker and the whitelist the
+    gate enforces must be the *same strings*, otherwise a worker that edits
+    exactly what it was told to edit gets rejected as out of scope. The card
+    generator's own rules allow ``./docs`` and cards in the wild carry absolute
+    paths, while ``_scope_path_matches`` compares against repository-relative
+    ``git diff --name-only`` output. So:
+
+    * ``./src/a.py`` / ``src/../lib/y.py`` → ``src/a.py`` / ``lib/y.py``;
+    * a trailing ``/`` is preserved (``docs/`` means "the directory");
+    * an absolute path under the repo root → its repo-relative form.
+
+    Returns ``""`` for an entry that carries no path *or* cannot name a path in a
+    repository diff (absolute paths outside the repo root, ``../x`` escapes). Those
+    are dropped rather than advertised: a whitelist entry no diff can match is a
+    trap, and dropping it means a card that declares only such entries ends up with
+    an empty whitelist and fails closed instead of looking scoped.
+    """
+    text = pattern.strip().strip("`").strip()
+    if not text:
+        return ""
+    candidate = Path(text)
+    if candidate.is_absolute():
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            return ""
+        try:
+            return resolved.relative_to(ROOT.resolve()).as_posix()
+        except ValueError:
+            return ""
+    trailing_slash = text.endswith("/")
+    parts: list[str] = []
+    for part in candidate.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts and parts[-1] != "..":
+                parts.pop()
+            else:
+                # Escapes the repo root: no repo diff can name this path.
+                return ""
+            continue
+        parts.append(part)
+    normalized = "/".join(parts)
+    if not normalized:
+        return ""
+    return normalized + "/" if trailing_slash else normalized
+
+
 def _allowed_files_from_in_scope(in_scope: object) -> list[str]:
-    """The card's declared writable paths, taken verbatim from ``in_scope``.
+    """The card's declared writable paths, normalized for the scope gate.
 
     T-6349: ``target_files`` *expands* globs against the filesystem, so it can be
     empty for a card that does declare scope (glob matching nothing yet, path the
@@ -7634,6 +7686,10 @@ def _allowed_files_from_in_scope(in_scope: object) -> list[str]:
     inherit that filesystem dependency: it is the card's own declaration, so it is
     copied one-to-one with only non-path entries (e.g. "除 NOTES.md 之外的任何文件")
     removed — the same filter ``_scope_path_matches`` applies when matching.
+
+    Every entry goes through :func:`_normalize_scope_pattern`, which is the same
+    normalizer ``_scope_path_matches`` applies, so "what the worker is told is
+    allowed" and "what the gate accepts" cannot drift apart.
 
     An empty result is meaningful: the card declares no usable path, and
     ``_enforce_card_scope`` then rejects the round instead of letting the scope
@@ -7646,10 +7702,11 @@ def _allowed_files_from_in_scope(in_scope: object) -> list[str]:
     for item in in_scope:
         if not isinstance(item, str):
             continue
-        pattern = item.strip().strip("`")
-        if not pattern or not _looks_path_shaped(pattern):
+        raw = item.strip().strip("`")
+        if not raw or not _looks_path_shaped(raw):
             continue
-        if pattern in seen:
+        pattern = _normalize_scope_pattern(raw)
+        if not pattern or pattern in seen:
             continue
         seen.add(pattern)
         allowed.append(pattern)
@@ -8389,15 +8446,41 @@ def _render_task_packet_section(paths: LoopPaths | None = None) -> str:
     if not isinstance(packet_data, dict):
         return "- <none>"
     packet = cast(TaskPacket, packet_data)
+    resolved_paths = _resolve_paths(paths)
+    task_card_data = _read_json_if_exists(resolved_paths.task_card)
+    task_card = task_card_data if isinstance(task_card_data, dict) else None
     lines = []
     # T-6349: allowed_files is the whitelist the gate enforces (card in_scope,
     # same source as target_files). It leads the section so the worker reads it
-    # before the expansion. An empty whitelist is a card defect, not a licence:
-    # `_enforce_card_scope` rejects the round (fail-closed), so say that up front
-    # instead of letting the worker infer scope from an empty file list.
-    allowed_files = packet.get("allowed_files", [])
-    if allowed_files:
-        lines.append(f"allowed_files (whitelist):\n{_as_prompt_list(allowed_files)}")
+    # before the expansion.
+    #
+    # Three states, deliberately distinguished (round-1 review): a packet written
+    # before allowed_files existed must not be rendered as "this card declares
+    # nothing" — that would print a fail-closed warning about a perfectly live
+    # card. When the packet has no key, derive the list from the task card; if
+    # even that is unreadable, say "unknown" instead of guessing a verdict.
+    card_patterns = (
+        _allowed_files_from_in_scope(task_card.get("in_scope")) if task_card is not None else None
+    )
+    if "allowed_files" in packet:
+        allowed_files = list(packet.get("allowed_files") or [])
+        allowed_note = ""
+        allowed_known = True
+    elif card_patterns is not None:
+        allowed_files = list(card_patterns)
+        allowed_note = " (from the task card; this packet predates allowed_files)"
+        allowed_known = True
+    else:
+        allowed_files = []
+        allowed_note = ""
+        allowed_known = False
+    if not allowed_known:
+        lines.append(
+            "allowed_files (whitelist):\n"
+            "- <unknown: this packet predates allowed_files and no task card was readable>"
+        )
+    elif allowed_files:
+        lines.append(f"allowed_files (whitelist){allowed_note}:\n{_as_prompt_list(allowed_files)}")
     else:
         lines.append(
             "allowed_files (whitelist):\n- <none>\n"
@@ -11051,18 +11134,43 @@ def _scope_path_matches(path: str, patterns: list[str]) -> bool:
     for raw in patterns:
         if not _looks_path_shaped(raw):
             continue
-        pattern = raw.strip().strip("`")
-        if pattern.endswith("/"):
-            if path == pattern.rstrip("/") or path.startswith(pattern):
-                return True
+        # T-6349: normalize through the same helper the whitelist renderer uses,
+        # so ``./src/a.py``, ``src/../lib/y.py`` and repo-root absolute paths
+        # mean the same thing on both sides of the gate.
+        pattern = _normalize_scope_pattern(raw)
+        if not pattern:
             continue
-        if fnmatch.fnmatch(path, pattern):
-            return True
-        if fnmatch.fnmatch(path, pattern.rstrip("/") + "/**"):
-            return True
-        if fnmatch.fnmatch(path, pattern.rstrip("/") + "/*"):
-            return True
+        for candidate in _scope_pattern_variants(pattern):
+            if candidate.endswith("/"):
+                if path == candidate.rstrip("/") or path.startswith(candidate):
+                    return True
+                continue
+            if fnmatch.fnmatch(path, candidate):
+                return True
+            if fnmatch.fnmatch(path, candidate.rstrip("/") + "/**"):
+                return True
+            if fnmatch.fnmatch(path, candidate.rstrip("/") + "/*"):
+                return True
     return False
+
+
+def _scope_pattern_variants(pattern: str) -> list[str]:
+    """The pattern plus its zero-directory form (``docs/**/*.md`` → ``docs/*.md``).
+
+    ``fnmatch`` has no concept of ``**``: it treats it as a single ``*`` that does
+    not cross ``/``, so ``docs/**/*.md`` does *not* match ``docs/a.md``. A card that
+    declares a recursive glob would therefore advertise a path the gate rejects —
+    the exact advised-but-rejected failure this card exists to kill. Collapsing the
+    ``**/`` segment restores the intended "any depth" meaning for the zero-depth
+    case; deeper paths are already matched by ``_normalize_scope_pattern``'s
+    trailing ``/**`` expansion.
+    """
+    variants = [pattern]
+    if "**/" in pattern:
+        collapsed = pattern.replace("**/", "")
+        if collapsed and collapsed != pattern:
+            variants.append(collapsed)
+    return variants
 
 
 _MANIFEST_LOCK_PAIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -11121,6 +11229,24 @@ def _scope_violation_message(violations: list[dict[str, str]]) -> str:
         f"scope violation: this round changed {len(violations)} path(s) outside the card's "
         f"in_scope — {listed}. The card's in_scope is an acceptance item, not a hint; "
         "revert the extra paths or widen in_scope on the card first."
+    )
+
+
+def _scope_whitelist_empty_message(changed_paths: list[str]) -> str:
+    """Distinct reason for the empty-whitelist branch (round-1 review).
+
+    "changed N paths outside in_scope" is a lie when the card declares *no*
+    in_scope at all: the worker cannot tell whether it overstepped or the card is
+    unusable, and the two need opposite fixes. This message names the card as the
+    defect, and lists the paths so the round stays diagnosable.
+    """
+    listed = ", ".join(changed_paths) if changed_paths else "<none>"
+    return (
+        "scope violation: the task card declares no usable in_scope path "
+        "(allowed_files is empty), so no change can be in scope — the round is failed "
+        "closed instead of being reviewed. Paths this round produced: "
+        f"{listed}. Fix the card (list the real files under in_scope) or revert the "
+        "changes; do not treat an empty whitelist as permission."
     )
 
 
@@ -11202,13 +11328,21 @@ def _enforce_card_scope(
     site would leave ``_card_scope_violations`` green and the gate dead (the same
     gap the T-5616 review found in the dsh fallback).
 
-    T-6349: an empty whitelist is fail-closed. ``_card_scope_violations`` still
-    answers "no claim, no violation" for cards that declare nothing (that is its
-    unit contract and the old behaviour for prose-only ``in_scope``), but this
-    entry point is the only place the gate is actually driven, so a round that
-    changed anything under such a card must not reach a reviewer. Otherwise the
-    whole scope check runs and passes on an empty pattern list — which is exactly
-    how out-of-scope commits got through.
+    T-6349: a declared-but-unusable whitelist (``in_scope`` present, no usable
+    path) is fail-closed: a round that produced changes is failed instead of being
+    reviewed. ``_card_scope_violations`` still answers "no claim, no violation"
+    for such cards (that is its unit contract and what legacy behaviour expects),
+    but this entry point is the only place the gate is driven, so the empty answer
+    must not be allowed to pass a round.
+
+    Known residual (review round 1, deliberately not closed here): if the worker
+    obeys the rendered warning and produces *no* commit, the round falls through to
+    the no-change path, which can be terminal success. Closing that requires
+    changing the no-change terminal semantics (``_single_round_handle_worker_noop``
+    + the PM outcome mapping), which reaches outside this card's file scope and
+    would flip seven existing orchestrator tests that pin "no change ⇒ not a scope
+    failure". It needs its own card; the message text below is what makes the
+    situation legible in the meantime.
     """
     own_round_paths = _own_round_paths(task_card, base_sha, head_sha, repo_root=repo_root)
     allowed_files = _allowed_files_from_in_scope(task_card.get("in_scope"))
@@ -11216,9 +11350,7 @@ def _enforce_card_scope(
         _fail_with_state(
             state,
             outcome="scope_violation",
-            message=_scope_violation_message(
-                [{"path": path, "reason": "no_allowed_files"} for path in own_round_paths]
-            ),
+            message=_scope_whitelist_empty_message(own_round_paths),
             exit_code=EXIT_SCOPE_VIOLATION,
             task_path=task_path,
             paths=paths,
