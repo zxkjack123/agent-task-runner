@@ -44,7 +44,7 @@
 | G9 workspace 可解析 | 按 tasks.workspace→notes 指令→项目 git location 找到目录且有 .git，否则不派 | D:911–964<!-- anchor: {"text": "    p = Path(os.path.expanduser(raw))", "offset": 0, "width": 53} -->、719–725<!-- anchor: {"text": "        # Resolve project directory", "offset": 0, "width": 6} --> | PRECONDITION-FAILED（具体正文见 B:2768–2806<!-- anchor: {"text": "    work: dict[str, Any],", "offset": 3, "width": 38} -->） | 未核实独立单卡。跨仓误落点背景 D:480–483<!-- anchor: {"text": "    1. 任务 notes 有跨仓库信号（\"跨仓库\"字样）**或**提及了项目 git 位置", "offset": 0, "width": 3} --> | 修正仓根及项目归属，不能回落当前 cwd |
 | G10 workspace 互斥 | 规范化 workspace 与其他 running 行不相同。未知 running workspace 保守视为占用 | D:971–1033<!-- anchor: {"text": "            return path_str", "offset": 0, "width": 62} -->、727–740<!-- anchor: {"text": "        # PM #3154: workspace 互斥门控——同一 workspace 至多一个 running", "offset": 0, "width": 13} --> | blocked_workspace= | T-5871 被 T-5356/后续 T-5347 挡住（V:559<!-- anchor: {"text": "**量化（拿队列里实际用过的卡逐条查磁盘）**：4479 的 in_scope **3/7 是幻觉路径**；5347 有 1 条是待新建测试（合法）；5356 的 **0/5 不存在**，它的失败是 worker 侧副作用。另：我先判「5871 4/4 不存在」是**我的脚本没展开 `~`，已撤回**。", "offset": 3, "width": 0} -->、673<!-- anchor: {"text": "**T-5871** 因 workspace 互斥排在 5347 之后，23:03 开始运行，结果待观察。", "offset": 0, "width": 0} -->） | 等占用结束，保持 queued。不另开第二派发器 |
 | G11 并发上限 | run_count(conn)<ATR_MAX_CONCURRENT 才选下一卡，环境变量默认值为1 | B:131<!-- anchor: {"id": "assign:_MAX_CONCURRENT", "offset": 0, "width": 0} -->。D:713–717<!-- anchor: {"text": "    while run_count(conn) < _MAX_CONCURRENT:", "offset": 0, "width": 4} --> | 无拒因，当前 tick 不选卡 | 未核实超限单卡。T-5356 的外部并发误归因不是此门失效 | 等槽位。不得把提高上限当作同仓并行许可 |
-| G12 task_id 单飞 | 同 task_id 已有 queued/running/blocked_deps 行则不再入队 | B:3677–3699<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 22} --> | enqueue_task: T-… 已有活跃队列行 | #5511 实现背景，未核实重复运行卡号 | 复用/排查已有队列行，不通过新 UUID 重投 |
+| G12 task_id 单飞 | 同 task_id 已有 queued/running/blocked_deps 行则不再入队 | B:3724–3746<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 22} --> | enqueue_task: T-… 已有活跃队列行 | #5511 实现背景，未核实重复运行卡号 | 复用/排查已有队列行，不通过新 UUID 重投 |
 
 ### 每道门治的是什么病
 
@@ -59,7 +59,7 @@
 - **G9**：挡住无任务仓根时把工作丢进共享 cwd 的误归因。独立卡号缺证据（D:922–924<!-- anchor: {"text": "         exists and is a git repo. Warning logged when path is invalid.", "offset": 0, "width": 2} -->）。
 - **G10**：T-5871 在 T-5347 后运行是正常串行，不是自动系统卡死（V:673<!-- anchor: {"text": "**T-5871** 因 workspace 互斥排在 5347 之后，23:03 开始运行，结果待观察。", "offset": 0, "width": 0} -->）。
 - **G11**：限制 ATR 槽位，不隔离其他 agent。T-5356 被外部提交污染的病仍需归因机制处理（V:619–637<!-- anchor: {"text": "**T-5356 还暴露了一个全新的、比前几个都阴的缺陷**：它的越界清单里 6 条是", "offset": 0, "width": 18} -->）。
-- **G12**：随机 task_uuid 不能当幂等键。同卡单飞按 task_id 判定（B:3677–3688<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 11} -->）。
+- **G12**：随机 task_uuid 不能当幂等键。同卡单飞按 task_id 判定（B:3724–3735<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 11} -->）。
 
 ### 判定顺序与边界
 
@@ -316,7 +316,7 @@ PM 管业务状态，ATR 管执行循环与质量证据，DSH 不复制 ATR 调�
 ### 接单前与开始
 
 1. DSH/登记者查 PM 卡、同 task_id 活跃行、workspace 占用及依赖。通过前述清单后交给既有 ATR 入口。
-2. 入队产生 task_uuid 与 loop_dir，队列初始 queued。UUID 不是任务身份，也不是完成凭证（B:3687–3699<!-- anchor: {"text": "    task_uuid = f\"T-{task_id}-{uuid.uuid4().hex[:8]}\"", "offset": 0, "width": 12} -->）。
+2. 入队产生 task_uuid 与 loop_dir，队列初始 queued。UUID 不是任务身份，也不是完成凭证（B:3734–3746<!-- anchor: {"text": "    task_uuid = f\"T-{task_id}-{uuid.uuid4().hex[:8]}\"", "offset": 0, "width": 12} -->）。
 3. dispatch_atr 写卡和 workspace_path、初始化运行文件后启动进程。派发器记录 worker_pid/workspace（B:1575–1684<!-- anchor: {"id": "def:_mark_atr_started", "offset": 0, "width": 109} -->。D:759–765<!-- anchor: {"text": "        proc = dispatch_atr(entry, project_dir)", "offset": 0, "width": 6} -->）。
 4. **当前缺口**：该开始路径没有把 PM tasks.status 自动改 doing，也没有 ATR-START notes 块。queue running 不能代称 PM doing。
 5. **未实现提案**：开始时由唯一 bridge 写幂等 ATR-START，包含 task_id、task_uuid、workspace、loop_dir、开始时间、PID。仅在任务仍可接单时更新 doing。
