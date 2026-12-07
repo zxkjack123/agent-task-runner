@@ -12,6 +12,7 @@ import argparse
 import ast
 import concurrent.futures
 import contextlib
+import contextvars
 import difflib
 import fnmatch
 import hashlib
@@ -3297,6 +3298,55 @@ def _resolve_dsh_channels() -> list[tuple[str, str, str]]:
     return channels
 
 
+# ── per-role model routing for the dsh backend (2026-12-07) ─────────────────
+# The dsh CLI has no `--model` flag and the `headless` profile ships no provider
+# table, so the only lever on which model a dispatch lands is a `--patch`
+# overlay. Worker and reviewer must sit on DIFFERENT model families, or the
+# review is the author grading itself (AGENTS.md rule 14).
+#
+# Why a ContextVar instead of function arguments: `_agent_command` is called
+# with `(backend, prompt)` / `(backend, prompt, sid)` by the dispatch loop and
+# is replaced by two-arg doubles across the existing test suite (24 in
+# test_orchestrator, 3 in test_dsh_dispatch_wiring). Widening either signature
+# breaks those doubles with `TypeError: unexpected keyword argument`. A
+# ContextVar carries (role, attempt) out-of-band, so every existing caller and
+# test double keeps working untouched.
+_DISPATCH_ROLE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "loop_dispatch_role", default=None
+)
+_DISPATCH_ATTEMPT: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "loop_dispatch_attempt", default=None
+)
+
+
+def _dsh_role_patch(role: str | None, attempt: int | None = None) -> str | None:
+    """Return the `dsh --patch` overlay path for this dispatch role.
+
+    `LOOP_DSH_WORKER_PATCH` for the worker, `LOOP_DSH_REVIEWER_PATCH` for the
+    reviewer, and `LOOP_DSH_FALLBACK_PATCH` once the primary channel has burned
+    its retry budget. The CLI path has no provider-level fallback chain (only
+    same-backend retries), so the degrade-to-official step is expressed as
+    "the last attempt swaps patch".
+
+    An absent/unknown role returns None rather than defaulting to the reviewer
+    channel: a dropped role must not silently land on the other family's model.
+    """
+    role_key = (role or "").strip().lower()
+    if role_key == "worker":
+        name = "LOOP_DSH_WORKER_PATCH"
+    elif role_key == "reviewer":
+        name = "LOOP_DSH_REVIEWER_PATCH"
+    else:
+        return None
+    primary = (os.environ.get(name) or "").strip()
+    if not primary:
+        return None
+    fallback = (os.environ.get("LOOP_DSH_FALLBACK_PATCH") or "").strip()
+    if fallback and attempt is not None and attempt >= 2:
+        return fallback
+    return primary
+
+
 def _build_dsh_command(
     exe: str,
     prompt: str,
@@ -3327,8 +3377,20 @@ def _build_dsh_command(
     # worker would silently lose what it did in the previous round — opencode
     # does resume (`dispatch_resume status=resume_hit`, T-6349 rounds 1→2), so
     # dropping it is a behaviour regression, not a neutral simplification.
+    #
+    # Model routing (2026-12-07): `--patch <file>` is a *launcher* flag, so it
+    # must sit between `--profile` and the app args (`--json`, `-`). Verified
+    # against the real CLI: `dsh --profile headless --patch ./x.yml --json -`
+    # composes the overlay, and `--dump-config` shows the patched provider.
+    # Placing it after `--json` would hand it to the headless app, which does
+    # not know `--patch` (same failure mode as `--json` on a non-headless
+    # profile: `error: unknown option`).
     sid = SessionManager.normalize_session_id(resume_session_id)
-    cmd = [exe, "--profile", "headless", "--json"]
+    cmd = [exe, "--profile", "headless"]
+    patch = _dsh_role_patch(_DISPATCH_ROLE.get(), _DISPATCH_ATTEMPT.get())
+    if patch:
+        cmd.extend(["--patch", patch])
+    cmd.append("--json")
     if sid:
         cmd.extend(["--session-id", sid])
     cmd.append("-")
@@ -5084,6 +5146,12 @@ def _run_auto_dispatch(
             attempt += 1
             current_attempt = attempt
             current_max_attempts = max_attempts
+            # Publish the routing context for this attempt. The dsh builder
+            # reads it to pick the `--patch` overlay; the other three backends
+            # ignore it. Set per attempt (not once per dispatch) so the
+            # fallback overlay can take over on the last retry.
+            _DISPATCH_ROLE.set(role)
+            _DISPATCH_ATTEMPT.set(attempt)
             # PM #3263 W-4: session wallclock budget checkpoint before every
             # attempt. Exhausted -> fail fast without spawning a subprocess,
             # reusing the existing DispatchTimeoutError chain.

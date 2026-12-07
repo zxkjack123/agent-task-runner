@@ -224,3 +224,114 @@ def test_agent_command_without_session_still_builds_dsh(monkeypatch) -> None:
     assert "--session-id" not in cmd
     assert cmd[-1] == "-"
     assert stdin_text == "task"
+
+
+# ── per-role model routing (2026-12-07) ─────────────────────────────────────
+#
+# The dsh backend has no `--model` flag and the `headless` profile ships no
+# provider table, so the only lever on which model a dispatch lands is a
+# `--patch` overlay. Worker and reviewer must sit on DIFFERENT families, or the
+# review is the author grading itself (AGENTS.md rule 14). These tests pin the
+# wiring: role -> env var -> `--patch` position, plus the degrade path.
+
+
+def _publish_route(role, attempt=None):
+    """Publish the routing context the dispatch loop sets before building a command.
+
+    The role travels in a ContextVar rather than as a builder argument: the
+    existing suite replaces `_agent_command` with two-arg doubles in 27 places
+    (24 in test_orchestrator, 3 in test_dsh_dispatch_wiring), so widening that
+    signature breaks tests that have nothing to do with model routing.
+    """
+    orchestrator._DISPATCH_ROLE.set(role)
+    orchestrator._DISPATCH_ATTEMPT.set(attempt)
+
+
+def test_worker_patch_is_emitted_and_sits_between_profile_and_json(monkeypatch) -> None:
+    """`--patch` is a launcher flag, so it must precede the app args.
+
+    `--json` and `-` belong to the headless app. If `--patch` slid after
+    `--json`, the app would parse it and abort with `error: unknown option`,
+    which is exactly how `--json` fails on a non-headless profile.
+    """
+    monkeypatch.setenv("LOOP_DSH_WORKER_PATCH", "/x/worker.patch.yml")
+    monkeypatch.delenv("LOOP_DSH_REVIEWER_PATCH", raising=False)
+    _publish_route("worker")
+    cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+
+    assert "--patch" in cmd
+    assert cmd[cmd.index("--patch") + 1] == "/x/worker.patch.yml"
+    assert cmd.index("--patch") < cmd.index("--json"), "patch must precede the app args"
+    assert cmd.index("--profile") < cmd.index("--patch")
+
+
+def test_reviewer_gets_its_own_patch_not_the_worker_one(monkeypatch) -> None:
+    """Cross-family review depends on the two roles resolving to different files."""
+    monkeypatch.setenv("LOOP_DSH_WORKER_PATCH", "/x/worker.patch.yml")
+    monkeypatch.setenv("LOOP_DSH_REVIEWER_PATCH", "/x/reviewer.patch.yml")
+
+    _publish_route("worker")
+    worker_cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+    _publish_route("reviewer")
+    reviewer_cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+
+    assert worker_cmd[worker_cmd.index("--patch") + 1] == "/x/worker.patch.yml"
+    assert reviewer_cmd[reviewer_cmd.index("--patch") + 1] == "/x/reviewer.patch.yml"
+
+
+def test_no_patch_env_keeps_the_plain_profile_command(monkeypatch) -> None:
+    """Unset env must degrade to the pre-patch command, not to a broken one."""
+    for name in ("LOOP_DSH_WORKER_PATCH", "LOOP_DSH_REVIEWER_PATCH", "LOOP_DSH_FALLBACK_PATCH"):
+        monkeypatch.delenv(name, raising=False)
+    _publish_route("worker")
+    cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+    assert "--patch" not in cmd
+    assert cmd == ["/bin/dsh", "--profile", "headless", "--json", "-"]
+
+
+def test_fallback_patch_takes_over_on_the_last_retry_attempt(monkeypatch) -> None:
+    """The CLI path has no provider chain, so the official floor is an attempt swap."""
+    monkeypatch.setenv("LOOP_DSH_REVIEWER_PATCH", "/x/reviewer.patch.yml")
+    monkeypatch.setenv("LOOP_DSH_FALLBACK_PATCH", "/x/fallback.patch.yml")
+
+    _publish_route("reviewer", attempt=1)
+    first, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+    _publish_route("reviewer", attempt=2)
+    last, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+
+    assert first[first.index("--patch") + 1] == "/x/reviewer.patch.yml"
+    assert last[last.index("--patch") + 1] == "/x/fallback.patch.yml"
+
+
+def test_agent_command_forwards_role_to_the_dsh_builder(monkeypatch) -> None:
+    """Guards the same silent-drop class of bug as the session-id gate.
+
+    Calling `_build_dsh_command` directly would bypass `_agent_command`; that is
+    how the resume defect stayed invisible. So this goes through the real
+    entry point.
+    """
+    monkeypatch.setattr(orchestrator, "_resolve_backend_exe", lambda _b: "/bin/dsh")
+    monkeypatch.setenv("LOOP_DSH_WORKER_PATCH", "/x/worker.patch.yml")
+    monkeypatch.setenv("LOOP_DSH_REVIEWER_PATCH", "/x/reviewer.patch.yml")
+
+    _publish_route("reviewer")
+    cmd, _, stdin_text = orchestrator._agent_command("dsh", "task")
+
+    assert cmd[cmd.index("--patch") + 1] == "/x/reviewer.patch.yml"
+    assert stdin_text == "task"
+
+
+def test_unknown_role_gets_no_overlay(monkeypatch) -> None:
+    """An absent/unknown role must not inherit a channel.
+
+    Both env vars are set here: if the resolver fell through to "reviewer"
+    (mutation M5), a dispatch with no role at all would land on the GPT family
+    while claiming to be unknown. Absence means "no overlay".
+    """
+    monkeypatch.setenv("LOOP_DSH_WORKER_PATCH", "/x/worker.patch.yml")
+    monkeypatch.setenv("LOOP_DSH_REVIEWER_PATCH", "/x/reviewer.patch.yml")
+
+    for role in (None, "", "supervisor"):
+        _publish_route(role)
+        cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+        assert "--patch" not in cmd, f"role={role!r} must not select a channel"
