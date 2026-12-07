@@ -80,9 +80,9 @@ checker = _load_module()
 
 @_requires_real_fixtures
 @pytest.mark.parametrize("gate,old,wrong", [
-    ("G1", "B:3549–3582", "B:3530–3563"),
+    ("G1", "B:3774–3807", "B:3755–3788"),
     ("G3", "D:47–93", "D:46–92"),
-    ("G7", "D:515–533", "D:514–532"),
+    ("G7", "D:513–530", "D:512–529"),
     ("G8", "D:535–536", "D:534–535"),
 ])
 def test_real_gate_inline_old_range(tmp_path, capsys, gate, old, wrong):
