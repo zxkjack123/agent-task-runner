@@ -186,3 +186,41 @@ def test_built_command_is_executable_shape(resume: str | None) -> None:
         assert "--session-id" in cmd
     else:
         assert "--session-id" not in cmd
+
+
+# ── the dispatch chain must actually hand the id over ───────────────────────
+
+
+def test_agent_command_forwards_session_id_to_dsh(monkeypatch) -> None:
+    """Regression: ``_agent_command`` used to drop the id before the builder ran.
+
+    ``_build_dsh_command`` learned to emit ``--session-id`` while
+    ``_agent_command`` still gated the third argument on a hard-coded backend
+    set ``{codex, claude, opencode}``. dsh fell through to the two-argument call,
+    so every round started a fresh session and the feed reported
+    ``dispatch_resume status=resume_miss sid=None`` — while the direct
+    ``_build_dsh_command`` tests stayed green because they bypassed this chain.
+
+    This test goes through ``_agent_command``, which is the path dispatch
+    actually uses.
+    """
+    monkeypatch.setattr(orchestrator, "_resolve_backend_exe", lambda backend: "/usr/bin/dsh")
+
+    cmd, sid, stdin_text = orchestrator._agent_command("dsh", "task", "session-keep-me")
+
+    assert sid == "session-keep-me", "_agent_command dropped the session id for dsh"
+    assert "--session-id" in cmd, f"argv has no --session-id: {cmd}"
+    assert cmd[cmd.index("--session-id") + 1] == "session-keep-me"
+    assert stdin_text == "task"
+
+
+def test_agent_command_without_session_still_builds_dsh(monkeypatch) -> None:
+    """Round 1 has no id; the chain must still produce a valid first-round argv."""
+    monkeypatch.setattr(orchestrator, "_resolve_backend_exe", lambda backend: "/usr/bin/dsh")
+
+    cmd, sid, stdin_text = orchestrator._agent_command("dsh", "task", None)
+
+    assert sid is None
+    assert "--session-id" not in cmd
+    assert cmd[-1] == "-"
+    assert stdin_text == "task"

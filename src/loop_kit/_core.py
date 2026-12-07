@@ -3121,7 +3121,17 @@ def _agent_command(
     exe = _resolve_backend_exe(backend)
     backend_key = backend.strip().lower()
     sid = SessionManager.normalize_session_id(resume_session_id)
-    if sid is not None and backend_key in {BACKEND_CODEX, BACKEND_CLAUDE, BACKEND_OPENCODE}:
+    # Every backend whose builder accepts a session id must be listed here, or
+    # the id is silently dropped on the way in. dsh was missing: its builder
+    # learned to emit --session-id while this gate still called it with two
+    # arguments, so the worker started a fresh session each round and the feed
+    # reported `dispatch_resume status=resume_miss sid=None` with no error.
+    if sid is not None and backend_key in {
+        BACKEND_CODEX,
+        BACKEND_CLAUDE,
+        BACKEND_OPENCODE,
+        BACKEND_DSH,
+    }:
         return build_cmd_fn(exe, prompt, sid)
     return build_cmd_fn(exe, prompt)
 
