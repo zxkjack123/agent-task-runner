@@ -208,6 +208,12 @@ class ReviewRequest(TypedDict):
 
 class TaskPacket(TypedDict):
     target_files: list[str]
+    # T-6349: the whitelist the round diff is finally judged against. It is
+    # derived from the same card ``in_scope`` that produces ``target_files`` —
+    # never hand-filled — so an empty list can only mean "this card declares no
+    # path", which the scope gate treats as fail-closed (see
+    # ``_enforce_card_scope``).
+    allowed_files: list[str]
     target_symbols: list[str]
     invariants: list[str]
     acceptance_checks: list[str]
@@ -3256,9 +3262,14 @@ def _build_dsh_command(
     prompt: str,
     resume_session_id: str | None = None,
 ) -> tuple[list[str], str | None, str | None]:
-    # Documented fallback only — NOT called in this pilot (dsh CLI not
-    # installed). The prompt travels as a positional argument and is subject
-    # to OS ARG_MAX; a >100KB prompt must fail-fast before this point.
+    # This is the ACTIVE path on hosts without the deepseek_harness Python
+    # package, which is the case on this workstation (2026-12-03: rc.3 install
+    # tree ships node_modules only; the module is not importable in system
+    # python3 nor in the ATR venv). `_dsh_sdk_available` returns False there and
+    # dispatch falls through to here — verified end-to-end by task card
+    # T-RCD3-1, worker+reviewer each dispatched once, APPROVED at round 1.
+    # The prompt travels as a positional argument and is subject to OS ARG_MAX;
+    # a >100KB prompt must fail-fast before this point.
     sid = SessionManager.normalize_session_id(resume_session_id)
     cmd = [exe, "--profile", "headless", prompt]
     return (cmd, sid or None, None)
@@ -7614,6 +7625,37 @@ def _resolve_context_files_safe(context_files: list[str], root: Path) -> list[Pa
     return out
 
 
+def _allowed_files_from_in_scope(in_scope: object) -> list[str]:
+    """The card's declared writable paths, taken verbatim from ``in_scope``.
+
+    T-6349: ``target_files`` *expands* globs against the filesystem, so it can be
+    empty for a card that does declare scope (glob matching nothing yet, path the
+    builder declines to expand, prose entries dropped). The whitelist must not
+    inherit that filesystem dependency: it is the card's own declaration, so it is
+    copied one-to-one with only non-path entries (e.g. "除 NOTES.md 之外的任何文件")
+    removed — the same filter ``_scope_path_matches`` applies when matching.
+
+    An empty result is meaningful: the card declares no usable path, and
+    ``_enforce_card_scope`` then rejects the round instead of letting the scope
+    check spin on an empty pattern list.
+    """
+    if not isinstance(in_scope, list):
+        return []
+    allowed: list[str] = []
+    seen: set[str] = set()
+    for item in in_scope:
+        if not isinstance(item, str):
+            continue
+        pattern = item.strip().strip("`")
+        if not pattern or not _looks_path_shaped(pattern):
+            continue
+        if pattern in seen:
+            continue
+        seen.add(pattern)
+        allowed.append(pattern)
+    return allowed
+
+
 def _build_task_packet(task_card: TaskCard, round_num: int, paths: LoopPaths | None = None) -> TaskPacket:
     in_scope = task_card.get("in_scope", [])
     target_files: list[str] = []
@@ -7762,6 +7804,10 @@ def _build_task_packet(task_card: TaskCard, round_num: int, paths: LoopPaths | N
     ]
 
     packet: TaskPacket = {
+        # T-6349: allowed_files and target_files are fed by the same card field
+        # in the same function, so the whitelist the worker sees cannot drift
+        # from the scope the gate enforces. Never fill this by hand.
+        "allowed_files": _allowed_files_from_in_scope(in_scope),
         "target_files": target_files,
         "target_symbols": target_symbols,
         "invariants": invariants,
@@ -8344,6 +8390,20 @@ def _render_task_packet_section(paths: LoopPaths | None = None) -> str:
         return "- <none>"
     packet = cast(TaskPacket, packet_data)
     lines = []
+    # T-6349: allowed_files is the whitelist the gate enforces (card in_scope,
+    # same source as target_files). It leads the section so the worker reads it
+    # before the expansion. An empty whitelist is a card defect, not a licence:
+    # `_enforce_card_scope` rejects the round (fail-closed), so say that up front
+    # instead of letting the worker infer scope from an empty file list.
+    allowed_files = packet.get("allowed_files", [])
+    if allowed_files:
+        lines.append(f"allowed_files (whitelist):\n{_as_prompt_list(allowed_files)}")
+    else:
+        lines.append(
+            "allowed_files (whitelist):\n- <none>\n"
+            "WARNING: this card declares no usable in_scope path. Do not change any "
+            "file: the scope gate fails this round (fail-closed)."
+        )
     target_files = packet.get("target_files", [])
     lines.append(f"target_files:\n{_as_prompt_list(target_files)}")
     target_symbols = packet.get("target_symbols", [])
@@ -11141,11 +11201,30 @@ def _enforce_card_scope(
     Kept as a separate entry point so the wiring is testable: deleting the call
     site would leave ``_card_scope_violations`` green and the gate dead (the same
     gap the T-5616 review found in the dsh fallback).
+
+    T-6349: an empty whitelist is fail-closed. ``_card_scope_violations`` still
+    answers "no claim, no violation" for cards that declare nothing (that is its
+    unit contract and the old behaviour for prose-only ``in_scope``), but this
+    entry point is the only place the gate is actually driven, so a round that
+    changed anything under such a card must not reach a reviewer. Otherwise the
+    whole scope check runs and passes on an empty pattern list — which is exactly
+    how out-of-scope commits got through.
     """
-    violations = _card_scope_violations(
-        task_card,
-        _own_round_paths(task_card, base_sha, head_sha, repo_root=repo_root),
-    )
+    own_round_paths = _own_round_paths(task_card, base_sha, head_sha, repo_root=repo_root)
+    allowed_files = _allowed_files_from_in_scope(task_card.get("in_scope"))
+    if not allowed_files and own_round_paths:
+        _fail_with_state(
+            state,
+            outcome="scope_violation",
+            message=_scope_violation_message(
+                [{"path": path, "reason": "no_allowed_files"} for path in own_round_paths]
+            ),
+            exit_code=EXIT_SCOPE_VIOLATION,
+            task_path=task_path,
+            paths=paths,
+        )
+        return
+    violations = _card_scope_violations(task_card, own_round_paths)
     if not violations:
         return
     _fail_with_state(
