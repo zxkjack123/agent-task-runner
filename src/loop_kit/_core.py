@@ -2282,6 +2282,36 @@ def _extract_opencode_session_id(stdout: str) -> str | None:
     return None
 
 
+def _extract_dsh_session_id(stdout: str) -> str | None:
+    """Extract the session ID from dsh headless NDJSON output.
+
+    ``dsh --profile headless --json`` emits one JSON object per line. The
+    session id appears on the first line (``{"type": "session", "sessionId":
+    …}``) and again on the final line (``{"type": "final", "sessionId": …}``).
+    Reading it back is the ONLY way to resume: the headless app refuses
+    ``--session-id`` for an id it has not persisted (``session "<id>" does not
+    exist; omit --session-id to start a new Session``), so the id cannot be
+    chosen up front the way claude's can. Without this the backend would start a
+    fresh session every round and a multi-round worker would silently lose its
+    own previous round.
+    """
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("type") in ("session", "final"):
+            session_id = obj.get("sessionId")
+            if isinstance(session_id, str) and session_id.strip():
+                return session_id.strip()
+    return None
+
+
 def _flatten_text_payload(value: object, max_depth: int = 10) -> str:
     def _flatten(value: object, depth: int) -> str:
         if depth <= 0:
@@ -3268,11 +3298,31 @@ def _build_dsh_command(
     # python3 nor in the ATR venv). `_dsh_sdk_available` returns False there and
     # dispatch falls through to here — verified end-to-end by task card
     # T-RCD3-1, worker+reviewer each dispatched once, APPROVED at round 1.
-    # The prompt travels as a positional argument and is subject to OS ARG_MAX;
-    # a >100KB prompt must fail-fast before this point.
+    #
+    # Prompt transport (2026-12-07, PM #6355): the prompt travels over stdin
+    # (`-`), not as a positional argument. A positional prompt is bounded by the
+    # kernel's single-argument limit — MAX_ARG_STRLEN = 32 * PAGE_SIZE = 131072
+    # bytes — while the real T-6349 task_packet.json alone is 52154 bytes (39.8%
+    # of the cap). A richer card would have died inside exec() with `OSError
+    # errno=7 Argument list too long`, which reads like a broken environment
+    # rather than an oversized prompt. Measured: 131KB passes, 140KB fails; a
+    # 420047-byte prompt via stdin succeeds. This also matches the other three
+    # backends, which all ship the prompt on stdin.
+    #
+    # `--json` is what makes resume possible at all. The headless app has no way
+    # to pre-assign a session id (`--session-id` only adopts an *existing*
+    # session, and errors on an unknown one), so the id is read back from the
+    # run's NDJSON output (`_extract_dsh_session_id`) and replayed on the next
+    # round. Without it every round would start a fresh session and a multi-round
+    # worker would silently lose what it did in the previous round — opencode
+    # does resume (`dispatch_resume status=resume_hit`, T-6349 rounds 1→2), so
+    # dropping it is a behaviour regression, not a neutral simplification.
     sid = SessionManager.normalize_session_id(resume_session_id)
-    cmd = [exe, "--profile", "headless", prompt]
-    return (cmd, sid or None, None)
+    cmd = [exe, "--profile", "headless", "--json"]
+    if sid:
+        cmd.extend(["--session-id", sid])
+    cmd.append("-")
+    return (cmd, sid or None, prompt)
 
 
 # ── dsh `.env` layer guard ──────────────────────────────────────────────────
@@ -5393,6 +5443,13 @@ def _run_auto_dispatch(
                     session_id = parsed
             elif backend == BACKEND_OPENCODE:
                 parsed = _extract_opencode_session_id(result.stdout or "")
+                if parsed:
+                    session_id = parsed
+            elif backend == BACKEND_DSH:
+                # The headless app cannot be handed a session id up front (it
+                # only adopts ids it has already persisted), so the id is read
+                # back from this round's NDJSON and stored for the next one.
+                parsed = _extract_dsh_session_id(result.stdout or "")
                 if parsed:
                     session_id = parsed
             _report_dispatch_result(

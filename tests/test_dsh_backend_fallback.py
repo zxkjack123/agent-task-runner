@@ -18,11 +18,29 @@ import importlib.util
 from loop_kit import orchestrator
 
 
-def test_cli_command_shape_is_profile_headless_with_positional_prompt():
+def test_cli_command_shape_is_profile_headless_with_prompt_on_stdin():
+    """The CLI branch must keep working, but the prompt no longer rides on argv.
+
+    This originally asserted ``["dsh", "--profile", "headless", "do the thing"]``
+    — a positional prompt. That shape is exactly the defect fixed on 2026-12-07
+    (PM #6355): a single argv entry is capped by the kernel at
+    ``MAX_ARG_STRLEN = 32 * PAGE_SIZE = 131072`` bytes, and the real T-6349
+    ``task_packet.json`` alone is 52154 bytes (39.8% of the cap). A richer card
+    would have died inside ``exec()`` with ``OSError errno=7 Argument list too
+    long`` — an error that reads like a broken environment, not an oversized
+    prompt. Measured on this host: 131KB passes, 140KB fails, 420047 bytes via
+    stdin succeeds.
+
+    The fallback still lands on the same executable, profile and headless app;
+    only the prompt transport changed, so the reason this test exists (the CLI
+    branch is reachable and correctly shaped) is preserved rather than dropped.
+    """
     cmd, sid, stdin_text = orchestrator._build_dsh_command("dsh", "do the thing")
-    assert cmd == ["dsh", "--profile", "headless", "do the thing"]
+
+    assert cmd == ["dsh", "--profile", "headless", "--json", "-"]
+    assert "do the thing" not in cmd, "prompt is back on argv — ARG_MAX defect returned"
     assert sid is None
-    assert stdin_text is None
+    assert stdin_text == "do the thing"
 
 
 def test_sdk_available_false_when_module_missing(monkeypatch):
