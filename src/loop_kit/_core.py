@@ -170,6 +170,10 @@ class VerificationResult(TypedDict):
     exit_code: int
     command: str
     expected_output: str
+    # Why an `expected_output` spec was not satisfied even though the command
+    # exited 0. Empty when the spec matched. Optional so every existing
+    # construction site keeps type-checking.
+    expected_mismatch: NotRequired[str]
 
 
 class PreflightPolicy(TypedDict, total=False):
@@ -1512,6 +1516,70 @@ def _copy_outcome_file(outcome_file: str | None, paths: LoopPaths | None = None)
 _VERIFICATION_MAX_OUTPUT_BYTES = 4096
 _VERIFICATION_DEFAULT_TIMEOUT_SEC = 30
 
+# `expected_output` semantics (2026-12-07, T-6311).
+#
+# The original rule was a bare substring test: `expected in output`. That reads
+# a *count* as a *string*, so a card that wrote `52 passed` failed a run whose
+# worker had actually produced `54 passed` -- exit 0, every selected test green,
+# round still marked failed. Measured on the real queue: 42 failed rows, and
+# this class is the one that turns correct work into a red row (T-6311 itself,
+# plus any card whose expected count was stale by the time it ran).
+#
+# Four forms are recognised, in this order:
+#   ""              -> no output check, exit code alone decides (unchanged)
+#   ">=N <label>"   -> output must contain a "<M> <label>" fragment with M >= N
+#                      e.g. ">=52 passed" is satisfied by "54 passed in 0.9s"
+#   "re:<regex>"    -> regex search, JSON-escaped backslashes allowed
+#   "<literal>"     -> literal substring (unchanged, so old cards keep working)
+#
+# `>=N` is deliberately a *lower* bound, not `==N`: the failure mode we are
+# removing is "more tests ran than the card predicted". Over-running tests is
+# evidence the work is done, never a reason to fail the round. A card that must
+# pin an exact count can write `re:^54 passed`.
+#
+# The bound compares the *number found in the output*, not the number of times
+# the label appears -- `54 passed` contains the label once, and a card that
+# means "at least 52 tests passed" must be satisfied by it.
+_VERIFICATION_MIN_COUNT_RE = re.compile(r"^>=\s*(\d+)\s+(\S.*)$")
+_VERIFICATION_REGEX_PREFIX = "re:"
+
+
+def _verification_expected_matches(expected: str, output: str) -> tuple[bool, str]:
+    """Satisfy an ``expected_output`` spec against command output.
+
+    Returns ``(ok, note)`` where ``note`` explains the decision in the words
+    used by the failing round message, so an operator reading ``state.json``
+    sees why the check failed rather than guessing.
+    """
+    if not expected or expected.isspace():
+        return True, ""
+    min_count = _VERIFICATION_MIN_COUNT_RE.match(expected)
+    if min_count:
+        threshold = int(min_count.group(1))
+        label = min_count.group(2)
+        found = re.findall(r"(\d[\d,]*)\s+" + re.escape(label), output)
+        numbers = [int(raw.replace(",", "")) for raw in found]
+        best = max(numbers) if numbers else None
+        if best is not None and best >= threshold:
+            return True, ""
+        if best is None:
+            return False, f"expected a '<number> {label}' fragment, found none"
+        return False, f"expected at least {threshold} {label!r}, found {best}"
+    if expected.startswith(_VERIFICATION_REGEX_PREFIX):
+        raw = expected[len(_VERIFICATION_REGEX_PREFIX) :]
+        try:
+            compiled = re.compile(raw)
+        except re.error as exc:
+            # A malformed pattern is a card defect. Fail closed with the reason
+            # named, so it is not mistaken for the command itself failing.
+            return False, f"invalid expected_output regex {raw!r}: {exc}"
+        if compiled.search(output):
+            return True, ""
+        return False, f"expected pattern /{raw}/ not found in output"
+    if expected in output:
+        return True, ""
+    return False, f"expected substring {expected[:80]!r} not found in output"
+
 
 def _execute_verification_check(verification: VerificationSpec) -> VerificationResult:
     """Execute a verification command safely and return its result.
@@ -1564,14 +1632,18 @@ def _execute_verification_check(verification: VerificationSpec) -> VerificationR
         if len(output) > _VERIFICATION_MAX_OUTPUT_BYTES:
             output = output[:_VERIFICATION_MAX_OUTPUT_BYTES] + "\n...[truncated]"
         passed = result.returncode == 0
-        if expected and not expected.isspace():
-            passed = passed and expected in (result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        mismatch = ""
+        if passed:
+            matched, mismatch = _verification_expected_matches(expected, combined)
+            passed = matched
         return {
             "passed": passed,
             "output": output,
             "exit_code": result.returncode,
             "command": cmd,
             "expected_output": expected,
+            "expected_mismatch": mismatch,
         }
     except subprocess.TimeoutExpired:
         return {
@@ -1610,6 +1682,10 @@ def _verification_failure_message(verification_result: VerificationResult) -> st
     else:
         shown_command = command
     message = f"verification command failed: `{shown_command}` (exit={exit_code})"
+    mismatch = str(verification_result.get("expected_mismatch", "")).strip()
+    if mismatch:
+        # exit=0 + red round is the confusing case; say which side disagreed.
+        message += f"\n  expected_output not satisfied: {mismatch}"
     output = str(verification_result.get("output", ""))
     if output.strip():
         message += "\n  output (tail): " + output[-_VERIFICATION_MESSAGE_OUTPUT_TAIL_CHARS:]

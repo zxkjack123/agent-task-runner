@@ -141,7 +141,13 @@ PM 元数据（tags/status/assignee/notes/workspace/dependencies）与 task_card
 - 错误：`python3 /other/repo/check_foo.py --check`、`python3 ~/opt/foo/check_foo.py --check`、含 `../` 的目标。R5 不认（D:343–358<!-- anchor: {"text": "    target = str(target or \"\").strip()", "offset": 0, "width": 15} -->）。
 - 错误：`rm -rf build && pip install -e . && pytest`。有副作用、全量运行且非单命令（B:235–238<!-- anchor: {"text": "- **只读、可安全重跑**：不得 `rm`、不得 `git push`、不得 `pip install`、不得启动长驻服务、不得写库或改动工作区状态。下游以 shlex 逐 token 执行（shell=False），命令必须是单条，不含管道、`&&`、重定向。", "offset": 0, "width": 3} -->）。
 - expected_output 只填已知确定锚，否则 `""`。timeout_sec 为整数秒，模板默认300，不是整个任务总预算（B:239<!-- anchor: {"text": "- expected_output 只在命令输出里有确定字面锚时才填（如 `\"1 passed\"`），否则给 `\"\"`；timeout_sec 给整数秒（默认 300）。", "offset": 0, "width": 0} -->）。
-- **禁令：`expected_output` 不得是裸计数**（`52 passed`、`826 passed`、`N tests`）。**理由（2026-12-06 事故，T-6311）**：卡里钉了 `"expected_output": "52 passed"`，而该任务本身要补两条测试——做完后输出变成 `54 passed`、命令 `exit=0`，却被字面锚判成验收失败。**判据**：只要 `expected_output` 能匹配 `^\s*\d+\s+passed\s*$` 一律视为缺陷卡。**正确写法二选一**：① `""`（交给 `exit` 码判定，最稳，推荐）；② 写不随数量变化的不变式，如 `"0 failed"`、`"no failures"`。同理禁用 `\d+ tests? collected`、`\d+ passed, \d+ skipped` 这类含计数的整串锚。
+- **禁令：`expected_output` 不得是裸计数**（`52 passed`、`826 passed`、`N tests`），**也不得是裸字面串**。**理由（2026-12-06 事故，T-6311）**：卡里钉了 `"expected_output": "52 passed"`，而该任务本身要补两条测试——做完后输出变成 `54 passed`、命令 `exit=0`，却被字面锚判成验收失败。**判据**：只要 `expected_output` 能匹配 `^\s*\d+\s+passed\s*$` 一律视为缺陷卡；任何未加 `>=` 或 `re:` 前缀的字面串也按缺陷卡处理（裸串是等值判定，同样会在数量变化时判错）。
+- **`expected_output` 的四种合法写法（判据以 `loop_kit/_core.py` 的 `_verification_expected_matches` 为准）**：
+  - `""`——不做输出判定，只看 `exit` 码。最稳，数量无关任务的默认选择。
+  - `">=N <label>"`——输出中存在 `<M> <label>` 片段且 `M >= N`，如 `">=52 passed"` 被 `54 passed in 0.9s` 满足。**这是计数类验收的推荐写法**：任务本身会增删测试时，下界不会因"多跑了"而误判。多个候选取最大那个比较。
+  - `"re:<正则>"`——正则搜索，需精确钉死数量时用 `"re:^54 passed$"`。**正则非法（如 `re:[unclosed`）按缺陷卡失败**，不会被当成命令失败。
+  - 不随数量变化的不变式字面串，如 `"0 failed"`、`"no failures"`、`"OK-4-ANCHORS"`——仅当该串确实与数量无关时合法。
+  - 判定优先级：空 → `>=N` → `re:` → 字面串。`exit != 0` 时一律失败，与 `expected_output` 无关（下界不能救回失败的命令）。
 - `py_compile` 在 B:237<!-- anchor: {"text": "- 正例：`\".venv/bin/python -m pytest tests/test_check_x.py -q\"`（in_scope 含 tests/test_check_x.py）、`\"python3 scripts/check_x.py --check\"`（in_scope 含 scripts/check_x.py）、`\".venv/bin/python -m py_compile src/foo/bar.py\"`（in_scope 含该文件）。", "offset": 0, "width": 0} --> 被列为 verification 示例，但 B:228<!-- anchor: {"text": "- **给出可执行的核验手段**。in_scope 含代码改动时，verification 或 constraints 必须给出一个能真正区分「做完」与「没做」的命令。**只有符号存在性的命令不算核验**：`grep -c \"<符号>\" >= N`、`python3 -m json.tool <文件>`、`test -f <路径>`、`py_compile` 这类只能证明「文件在/语法对」，不能证明「行为对」，一律视为无核验手段。", "offset": 0, "width": 0} --> 明确不算行为核验。它不得独立满足代码任务的验收充分性。
 - `null` 合法不等于可派：有代码改动且无 tests/禁令/合格 constraints 核验仍会被 G7 拒绝。
 
