@@ -118,23 +118,22 @@ def _reset_fake_harness_instances() -> None:
 
 @pytest.fixture(autouse=True)
 def _isolate_dispatch_routing_context() -> None:
-    """Keep the out-of-band routing ContextVars from leaking between tests.
+    """Keep the out-of-band routing ContextVars from leaking between modules.
 
     ``_run_auto_dispatch`` publishes role/attempt/loop-dir on ContextVars, and
-    ContextVars are not reset by pytest teardown. Without this fixture the
-    dispatch tests below leave ``_DISPATCH_LOOP_DIR`` set, which then adds a
-    stray ``--add-dir`` to command-shape tests in *other* modules (observed as
+    ContextVars are not reset by pytest teardown. Other modules call it before
+    this one, so a stale ``_DISPATCH_LOOP_DIR`` would add a stray ``--add-dir``
+    to command-shape tests here and in later modules (observed as
     order-dependent failures in test_dsh_backend_fallback.py and
-    test_dsh_command_shape.py). Restore the previous values afterwards so an
-    explicitly pre-set context is not silently discarded.
+    test_dsh_command_shape.py). Clear the slots per test and leave them clean
+    afterwards; no test in this module relies on an inherited context.
     """
     names = ("_DISPATCH_ROLE", "_DISPATCH_ATTEMPT", "_DISPATCH_LOOP_DIR")
-    saved = [getattr(orchestrator, name).get() for name in names]
     for name in names:
         getattr(orchestrator, name).set(None)
     yield
-    for name, value in zip(names, saved, strict=True):
-        getattr(orchestrator, name).set(value)
+    for name in names:
+        getattr(orchestrator, name).set(None)
 
 
 def _install_fake_module(monkeypatch: pytest.MonkeyPatch, result: FakeRunResult) -> None:
