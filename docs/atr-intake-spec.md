@@ -149,17 +149,42 @@ PM 元数据（tags/status/assignee/notes/workspace/dependencies）与 task_card
 - 合格：无法由 goal/scope 推出可信命令时填 `null`。不是空字符串，也不是猜一个脚本名（B:233–240<!-- anchor: {"text": "verification（下游自动验收命令，可为 null）:", "offset": 0, "width": 7} -->）。
 - 合格替代核验：已存在的 `python3 scripts/check_foo.py --check`，同时写入 constraints。目标必须是本仓相对路径（G7）。
 - 错误：`python3 /other/repo/check_foo.py --check`、`python3 ~/opt/foo/check_foo.py --check`、含 `../` 的目标。R5 不认（D:343–358<!-- anchor: {"text": "    target = str(target or \"\").strip()", "offset": 0, "width": 15} -->）。
-- 错误：`rm -rf build && pip install -e . && pytest`。有副作用、全量运行且非单命令（B:236–239<!-- anchor: {"text": "- **只读、可安全重跑**：不得 `rm`、不得 `git push`、不得 `pip install`、不得启动长驻服务、不得写库或改动工作区状态。下游以 shlex 逐 token 执行（shell=False），命令必须是单条，不含管道、`&&`、重定向。", "offset": 0, "width": 3} -->）。
+- 错误：`rm -rf build && pip install -e . && pytest`。有副作用、全量运行；且当前 loop_kit 以 `shlex` + `shell=False` 执行，裸 `&&` 会被拆成子进程参数、不会串联。确需串联时只能把整串放进单 token 的 shell 包装（见下文推荐写法），不得把裸 `&&` 直接写进 command（B:236–239<!-- anchor: {"text": "- **只读、可安全重跑**：不得 `rm`、不得 `git push`、不得 `pip install`、不得启动长驻服务、不得写库或改动工作区状态。下游以 shlex 逐 token 执行（shell=False），命令必须是单条，不含管道、`&&`、重定向。", "offset": 0, "width": 3} -->）。
 - expected_output 只填已知确定锚，否则 `""`。timeout_sec 为整数秒，模板默认300，不是整个任务总预算（B:240<!-- anchor: {"text": "- expected_output **不要写裸计数**（`\"1 passed\"`、`\"52 passed\"` 一律不合格）：任务本身增删测试时数量必然变化，等值判定会把\"干对了\"判成失败。写法三选一——① `\"\"`（只看退出码，最稳）；② `\">=N <label>\"`（如 `\">=52 passed\"`，输出里存在 `<M> <label>` 且 M >= N 即通过，**计数类验收推荐这个**）；③ `\"re:<正则>\"`（需精确钉数时用，如 `\"re:^0 failed$\"`）。另可写与数量无关的不变式字面串，如 `\"0 failed\"`、`\"OK-4-ANCHORS\"`。timeout_sec 给整数秒（默认 300）。", "offset": 0, "width": 0} -->）。
-- **禁令：`expected_output` 不得是裸计数**（`52 passed`、`826 passed`、`N tests`），**也不得是裸字面串**。**理由（2026-12-06 事故，T-6311）**：卡里钉了 `"expected_output": "52 passed"`，而该任务本身要补两条测试——做完后输出变成 `54 passed`、命令 `exit=0`，却被字面锚判成验收失败。**判据**：只要 `expected_output` 能匹配 `^\s*\d+\s+passed\s*$` 一律视为缺陷卡；任何未加 `>=` 或 `re:` 前缀的字面串也按缺陷卡处理（裸串是等值判定，同样会在数量变化时判错）。
+- **禁令：`expected_output` 不得是裸计数**（`52 passed`、`826 passed`、`N tests`）。**理由（2026-12-06 事故，T-6311）**：卡里钉了 `"expected_output": "52 passed"`，而该任务本身要补两条测试——做完后输出变成 `54 passed`、命令 `exit=0`，却被字面锚判成验收失败。**判据**：只要 `expected_output` 能匹配 `^\s*\d+\s+passed\s*$` 一律视为缺陷卡。字面串只允许用作**与数量无关且成功路径必然打印**的不变式（推荐 `ATR_VERIFY_OK` 哨兵），不得拿它承载计数。
 - **`expected_output` 的四种合法写法（判据以 `loop_kit/_core.py` 的 `_verification_expected_matches` 为准）**：
   - `""`——不做输出判定，只看 `exit` 码。最稳，数量无关任务的默认选择。
   - `">=N <label>"`——输出中存在 `<M> <label>` 片段且 `M >= N`，如 `">=52 passed"` 被 `54 passed in 0.9s` 满足。**这是计数类验收的推荐写法**：任务本身会增删测试时，下界不会因"多跑了"而误判。多个候选取最大那个比较。
   - `"re:<正则>"`——正则搜索，需精确钉死数量时用 `"re:^54 passed$"`。**正则非法（如 `re:[unclosed`）按缺陷卡失败**，不会被当成命令失败。
-  - 不随数量变化的不变式字面串，如 `"0 failed"`、`"no failures"`、`"OK-4-ANCHORS"`——仅当该串确实与数量无关时合法。
+  - 不随数量变化的不变式字面串，如 `"no failures"`、`"OK-4-ANCHORS"`、`"ATR_VERIFY_OK"`——仅当该串确实与数量无关、且命令在成功路径上必然打印时合法。**pytest 的 `"0 failed"` 不在此列：pytest 全绿只打印进度点与 `N passed`（另有 warnings 摘要），零计数不打印，故 `0 failed` 恒不可满足；`"0 errors"` 同理**。只有非 pytest 输出且该工具确实打印零计数时，才可另行评估其字面串。
   - 判定优先级：空 → `>=N` → `re:` → 字面串。`exit != 0` 时一律失败，与 `expected_output` 无关（下界不能救回失败的命令）。
 - `py_compile` 在 B:238<!-- anchor: {"text": "- 正例：`\".venv/bin/python -m pytest tests/test_check_x.py -q\"`（in_scope 含 tests/test_check_x.py）、`\"python3 scripts/check_x.py --check\"`（in_scope 含 scripts/check_x.py）、`\".venv/bin/python -m py_compile src/foo/bar.py\"`（in_scope 含该文件）。", "offset": 0, "width": 0} --> 被列为 verification 示例，但 B:229<!-- anchor: {"text": "- **给出可执行的核验手段**。in_scope 含代码改动时，verification 或 constraints 必须给出一个能真正区分「做完」与「没做」的命令。**只有符号存在性的命令不算核验**：`grep -c \"<符号>\" >= N`、`python3 -m json.tool <文件>`、`test -f <路径>`、`py_compile` 这类只能证明「文件在/语法对」，不能证明「行为对」，一律视为无核验手段。", "offset": 0, "width": 0} --> 明确不算行为核验。它不得独立满足代码任务的验收充分性。
 - `null` 合法不等于可派：有代码改动且无 tests/禁令/合格 constraints 核验仍会被 G7 拒绝。
+
+### pytest 期望串的验收口径（2026-12-08，T-6422）
+
+- **根因**：pytest 全绿只打印进度点与 `N passed`（另有 warnings 摘要），零计数不打印——没有 `0 failed`、也没有 `0 errors`。因此对 pytest 命令写 `expected_output: "0 failed"` 或 `"0 errors"` **恒不可满足**：命令 `exit=0`，但期望串在输出里不存在，验收仍判 FAIL。`re:^0 failed$` 同样恒不可满足，因为它锚定一行根本不存在的输出。
+- **推荐写法（单一判据，计数无关）**：
+
+  ```yaml
+  verification:
+    command: "bash -c 'python3 -m pytest tests/test_foo.py -q && echo ATR_VERIFY_OK'"
+    expected_output: "ATR_VERIFY_OK"
+    timeout_sec: 300
+  ```
+
+  命令尾部接 `&& echo ATR_VERIFY_OK`：只有 pytest 全绿（`exit 0`）才会执行 `echo`，哨兵因此同时证明「命令成功」与「链走到了最后」。`expected_output` 取 `ATR_VERIFY_OK`，与测试数量无关。当前 loop_kit 用 `shlex` + `shell=False`，所以整串必须包进 `bash -c '...'` 成为单个 token；直接把 `pytest ... && echo ...` 写进 command 会让 pytest 收到 `&&` 参数而报错。
+- **反例（都判缺陷卡）**：
+
+  | 写法 | 为什么错 |
+  |---|---|
+  | `expected_output: "0 failed"` + pytest | pytest 零计数不打印，恒不可满足 |
+  | `expected_output: "0 errors"` + pytest | 同上，恒不可满足 |
+  | `expected_output: "re:^0 failed$"` + pytest | 锚定不存在的行，恒不可满足 |
+  | `expected_output: "52 passed"` | 裸计数；补测试后变 `54 passed` 即误判（T-6311） |
+  | `command: "python3 -m pytest ... && echo ATR_VERIFY_OK"` | 裸 `&&` 被 shlex 拆开，pytest 收到 `&&` 与 `echo` 参数；须用 `bash -c '...'` 包裹 |
+
+- **判定式**：`expected_output` 里出现 `0 failed`/`0 errors` 且命令是 pytest → 判缺陷；要证明测试全绿，用 `exit 0`（`expected_output: ""`）或 `ATR_VERIFY_OK` 哨兵，不要用零计数。
 
 ### context_files
 
@@ -234,7 +259,7 @@ T-5483 blocked_deps 是依赖未解除的样本，不能靠重复入队解决（
 - [ ] G11：全局并发槽位可用。不可用时接受排队，不宣称执行失败。
 - [ ] G12：同 task_id 无活跃重复队列。依赖与现有结果已回读。
 - [ ] G13：**宿主的 DSH build pin 与实际引擎一致，或该漂移被显式登记为免检**。判据：`python3 -m loop_kit doctor` 的 `target_build` 行；不一致时 stderr 每轮都会带 `WARNING: dsh version mismatch`（实测出现在 4 个失败样本的 stderr 首行）。处置二选一——① 把 `ATR_DSH_EXPECTED_BUILD` 设为当前 `DSH_VERSION`（rc.3）；② 若刻意为兼容性验证保留旧 pin，写进下面的免检清单并在派件 notes 引用。**为什么进派前清单**：该告警**不改变退出码**（实测 `rc=0` 的成功轮同样带它），所以它不是失败原因；但每个失败的 stderr 都被它顶到第一行，复盘时会把真因挤到很后面——这是"信号被噪声淹没"，不是"信号不存在"。
-- [ ] 另见 `### verification` 的**裸计数禁令**：`expected_output` 写成 `"52 passed"` 会让"任务本身补了测试"反被判失败（T-6311）。
+- [ ] 另见 `### verification` 的**裸计数禁令**：`expected_output` 写成 `"52 passed"` 会让"任务本身补了测试"反被判失败（T-6311）；pytest 任务不要写 `"0 failed"`（零计数不打印，恒不可满足），推荐 `&& echo ATR_VERIFY_OK` + `expected_output: "ATR_VERIFY_OK"`。
 
 ### 带注释完整模板
 
@@ -276,8 +301,8 @@ card:
     - "docs/foo.md"
   output_format: code         # 六值见第2节。script 的提示冲突见缺陷表
   verification:
-    command: "python3 -m pytest tests/test_foo.py -q"
-    expected_output: ""       # 不猜输出文本。已知确定锚才填写
+    command: "bash -c 'python3 -m pytest tests/test_foo.py -q && echo ATR_VERIFY_OK'"
+    expected_output: "ATR_VERIFY_OK"  # 计数无关哨兵；不得写 "0 failed"（pytest 恒不打印）
     timeout_sec: 300           # 秒。没有可信命令则 verification: null
   context_files: []            # 必读资料最多10项，不能当成改动授权
 ```
