@@ -3532,11 +3532,21 @@ def _dsh_sdk_available() -> bool:
     return importlib.util.find_spec("deepseek_harness") is not None
 
 
+_DSH_EXE_FALLBACK_DIRS = (
+    # `shutil.which` only sees the caller's PATH. Under systemd the unit's PATH
+    # is often narrower than the login shell's (no ~/.local/bin, no ~/bin), so a
+    # perfectly good dsh install becomes "Cannot find executable for backend=dsh".
+    # Look in the per-user install locations before giving up.
+    "~/.local/bin",
+    "~/bin",
+)
+
+
 def _resolve_dsh_exe(backend: str) -> str:
-    return _resolve_exe_from_candidates(
-        backend=backend,
-        candidates=[shutil.which(BACKEND_DSH)],
-    )
+    candidates: list[str | None] = [os.environ.get("LOOP_DSH_EXE") or None, shutil.which(BACKEND_DSH)]
+    for rel in _DSH_EXE_FALLBACK_DIRS:
+        candidates.append(str(Path(rel).expanduser() / BACKEND_DSH))
+    return _resolve_exe_from_candidates(backend=backend, candidates=candidates)
 
 
 def _dsh_parse_event(role: str, backend: str, line: str) -> str | None:

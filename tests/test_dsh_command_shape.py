@@ -335,3 +335,54 @@ def test_unknown_role_gets_no_overlay(monkeypatch) -> None:
         _publish_route(role)
         cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
         assert "--patch" not in cmd, f"role={role!r} must not select a channel"
+
+
+def test_dsh_exe_found_via_local_bin_when_path_is_narrow(monkeypatch, tmp_path) -> None:
+    """A systemd unit's PATH often omits the per-user bin dirs.
+
+    ``auto-dispatcher.service`` sets
+    ``PATH=~/.nvm/.../bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin``
+    while ``dsh`` is installed at ``~/.local/bin/dsh``. ``shutil.which`` therefore
+    misses it and the dispatch dies with ``Cannot find executable for backend=dsh``
+    — which reads like a broken install rather than an environment gap.
+    """
+    fake = tmp_path / "dsh"
+    fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake.chmod(0o755)
+
+    monkeypatch.delenv("LOOP_DSH_EXE", raising=False)
+    monkeypatch.setattr(orchestrator.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(orchestrator, "_DSH_EXE_FALLBACK_DIRS", (str(tmp_path),))
+
+    assert orchestrator._resolve_dsh_exe("dsh") == str(fake)
+
+
+def test_dsh_exe_env_override_wins(monkeypatch, tmp_path) -> None:
+    """An explicit ``LOOP_DSH_EXE`` must beat both PATH and the fallback dirs."""
+    explicit = tmp_path / "custom-dsh"
+    explicit.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    explicit.chmod(0o755)
+    decoy = tmp_path / "bin" / "dsh"
+    decoy.parent.mkdir()
+    decoy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    decoy.chmod(0o755)
+
+    monkeypatch.setenv("LOOP_DSH_EXE", str(explicit))
+    monkeypatch.setattr(orchestrator.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(orchestrator, "_DSH_EXE_FALLBACK_DIRS", (str(decoy.parent),))
+
+    assert orchestrator._resolve_dsh_exe("dsh") == str(explicit)
+
+
+def test_dsh_exe_still_raises_when_nothing_exists(monkeypatch, tmp_path) -> None:
+    """The fallback must not turn "not installed" into a silent success."""
+    monkeypatch.delenv("LOOP_DSH_EXE", raising=False)
+    monkeypatch.setattr(orchestrator.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(orchestrator, "_DSH_EXE_FALLBACK_DIRS", (str(tmp_path / "nothing"),))
+
+    try:
+        orchestrator._resolve_dsh_exe("dsh")
+    except RuntimeError as exc:
+        assert "backend=dsh" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError when no candidate exists")
