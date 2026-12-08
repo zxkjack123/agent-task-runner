@@ -32,7 +32,7 @@
 |---|---|---|
 | 完整命令 | `/home/gw/.local/bin/dsh --profile headless --patch /home/gw/.dsh/atr/worker.patch.yml --json --add-dir /home/gw/opt/project_management/data/loop_runs/T-6371-b6c11f7a -`，prompt（31,549 字符）走 stdin | 同形命令，`--patch /home/gw/.dsh/atr/reviewer.patch.yml` |
 | exit code | 0 | 0 |
-| 输出形态 | NDJSON 135 行 / 65,562 B：`session`×1、`status`×44、`thinking`×19、`tool_call`×24、`tool_result`×24、`text`×1、`final`×1；首行 `session` 带 id `session-62fcc450-f1be-4a4c-a65c-1dd28b23104a`；`final.reason.kind=completed`，`final.text` 以“T-6371 完成…”开头 | NDJSON 30,935 B，同样 `session` 起、`final` 止；`session-95a9b083-a9fa-461a-b8e8-c88a26465f97` |
+| 输出形态 | 114 行 NDJSON（调度日志共 135 行）/ 65,562 B：`session`×1、`status`×44、`thinking`×19、`tool_call`×24、`tool_result`×24、`text`×1、`final`×1；首行 `session` 带 id `session-62fcc450-f1be-4a4c-a65c-1dd28b23104a`；`final.reason.kind=completed`，`final.text` 以“T-6371 完成…”开头 | 45 行 NDJSON / 30,935 B：`session`×1、`status`×22、`text`×3、`tool_call`×9、`tool_result`×9、`final`×1；同样以 `session` 起、`final` 止；`session-95a9b083-a9fa-461a-b8e8-c88a26465f97` |
 | 耗时 | 99 s（04:50:00Z → 04:51:39Z） | 63 s（04:51:40Z → 04:52:43Z） |
 | transcript | `/home/gw/opt/project_management/data/loop_runs/T-6371-b6c11f7a/logs/worker_dispatch.log` | `/home/gw/opt/project_management/data/loop_runs/T-6371-b6c11f7a/logs/reviewer_dispatch.log` |
 
