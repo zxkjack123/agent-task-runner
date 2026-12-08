@@ -116,6 +116,27 @@ def _reset_fake_harness_instances() -> None:
     FakeHarness.instances = []
 
 
+@pytest.fixture(autouse=True)
+def _isolate_dispatch_routing_context() -> None:
+    """Keep the out-of-band routing ContextVars from leaking between tests.
+
+    ``_run_auto_dispatch`` publishes role/attempt/loop-dir on ContextVars, and
+    ContextVars are not reset by pytest teardown. Without this fixture the
+    dispatch tests below leave ``_DISPATCH_LOOP_DIR`` set, which then adds a
+    stray ``--add-dir`` to command-shape tests in *other* modules (observed as
+    order-dependent failures in test_dsh_backend_fallback.py and
+    test_dsh_command_shape.py). Restore the previous values afterwards so an
+    explicitly pre-set context is not silently discarded.
+    """
+    names = ("_DISPATCH_ROLE", "_DISPATCH_ATTEMPT", "_DISPATCH_LOOP_DIR")
+    saved = [getattr(orchestrator, name).get() for name in names]
+    for name in names:
+        getattr(orchestrator, name).set(None)
+    yield
+    for name, value in zip(names, saved, strict=True):
+        getattr(orchestrator, name).set(value)
+
+
 def _install_fake_module(monkeypatch: pytest.MonkeyPatch, result: FakeRunResult) -> None:
     module = types.ModuleType("deepseek_harness")
     module.DeepSeekHarness = lambda **kwargs: FakeHarness(result, **kwargs)  # type: ignore[attr-defined]
@@ -1066,7 +1087,8 @@ print(json.dumps({"type": "final", "sessionId": "session-stub-1", "reason": {"ki
     monkeypatch.setenv("LOOP_DSH_EXE", str(stub))
     cmd, sid, stdin_text = orchestrator._agent_command("dsh", "Reply with the single word: pong")
     assert sid is None
-    assert cmd[0] == str(stub)
+    assert cmd == [str(stub), "--profile", "headless", "--json", "-"]
+    assert stdin_text == "Reply with the single word: pong"
     stdout = _run_dsh_cli(cmd, stdin_text, tmp_path)
 
     summaries = [
