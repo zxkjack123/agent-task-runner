@@ -3317,6 +3317,18 @@ _DISPATCH_ROLE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 _DISPATCH_ATTEMPT: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "loop_dispatch_attempt", default=None
 )
+# The bus directory (`--loop-dir`) lives OUTSIDE the task workspace whenever the
+# round is started by the PM bridge: workspaces are project repos under
+# ~/work/..., while loop_dir is ~/opt/project_management/data/loop_runs/<id>/.
+# The dsh sandbox only grants the workspace, so the worker's write of
+# work_report.json and the reviewer's write of review_report.json were both
+# denied — the artifact check then timed out at 300s and ATR synthesized an
+# empty partial report ("no tool activity captured"), losing the real one.
+# Carried out-of-band for the same reason as role/attempt: widening
+# _build_dsh_command's signature breaks the test doubles.
+_DISPATCH_LOOP_DIR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "loop_dispatch_loop_dir", default=None
+)
 
 
 def _dsh_role_patch(role: str | None, attempt: int | None = None) -> str | None:
@@ -3391,6 +3403,11 @@ def _build_dsh_command(
     if patch:
         cmd.extend(["--patch", patch])
     cmd.append("--json")
+    add_dir = (_DISPATCH_LOOP_DIR.get() or "").strip()
+    if add_dir:
+        # `--add-dir` is an app flag (it appears in `dsh --profile headless
+        # --help`), so it belongs after `--json`, alongside `--session-id`.
+        cmd.extend(["--add-dir", add_dir])
     if sid:
         cmd.extend(["--session-id", sid])
     cmd.append("-")
@@ -5162,6 +5179,13 @@ def _run_auto_dispatch(
             # fallback overlay can take over on the last retry.
             _DISPATCH_ROLE.set(role)
             _DISPATCH_ATTEMPT.set(attempt)
+            # Same lifetime as role/attempt. Published per attempt so a later
+            # retry that re-resolved the loop dir (a resumed round) is not stuck
+            # on the first attempt's value.
+            try:
+                _DISPATCH_LOOP_DIR.set(str(_resolve_paths().dir.resolve()))
+            except Exception:  # noqa: BLE001 — never fail a dispatch over this
+                _DISPATCH_LOOP_DIR.set(None)
             # PM #3263 W-4: session wallclock budget checkpoint before every
             # attempt. Exhausted -> fail fast without spawning a subprocess,
             # reusing the existing DispatchTimeoutError chain.

@@ -386,3 +386,70 @@ def test_dsh_exe_still_raises_when_nothing_exists(monkeypatch, tmp_path) -> None
         assert "backend=dsh" in str(exc)
     else:
         raise AssertionError("expected RuntimeError when no candidate exists")
+
+
+def test_loop_dir_is_added_as_writable_dir(monkeypatch) -> None:
+    """The bus directory lives outside the workspace under the PM bridge.
+
+    ATR dispatches with ``cwd=<task workspace>`` (~/work/...) but keeps the bus
+    in ``~/opt/project_management/data/loop_runs/<id>/``. The sandbox grants only
+    the workspace, so both the worker's ``work_report.json`` and the reviewer's
+    ``review_report.json`` writes were denied; the artifact check then timed out
+    at 300s and ATR synthesized an empty ``files_changed: []`` report, discarding
+    the real one (T-6365, 2026-12-08).
+    """
+    _publish_route("worker")
+    orchestrator._DISPATCH_LOOP_DIR.set("/bus/T-1")
+
+    cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+
+    assert cmd[cmd.index("--add-dir") + 1] == "/bus/T-1"
+
+
+def test_add_dir_follows_json_and_precedes_stdin() -> None:
+    """`--add-dir` is an app flag, so it must sit after `--json`.
+
+    Putting it after the trailing ``-`` would hand it to stdin, and putting it
+    before ``--json`` would not match the headless app's parser. Same class of
+    mistake as placing ``--patch`` after ``--json`` (it is a launcher flag and
+    belongs before).
+    """
+    _publish_route("reviewer")
+    orchestrator._DISPATCH_LOOP_DIR.set("/bus/T-2")
+
+    cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+
+    assert cmd.index("--json") < cmd.index("--add-dir")
+    assert cmd.index("--add-dir") < cmd.index("-")
+
+
+def test_no_add_dir_when_loop_dir_absent(monkeypatch) -> None:
+    """An unset loop dir must not emit a bare `--add-dir` (which would eat `-`)."""
+    _publish_route("worker")
+    orchestrator._DISPATCH_LOOP_DIR.set(None)
+
+    cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+
+    assert "--add-dir" not in cmd
+    assert cmd[-1] == "-"
+
+@pytest.fixture(autouse=True)
+def _reset_dispatch_context():
+    """Isolate the dispatch ContextVars between tests.
+
+    `_DISPATCH_ROLE` / `_DISPATCH_ATTEMPT` / `_DISPATCH_LOOP_DIR` are published by
+    the real dispatch loop and read by `_build_dsh_command`. A test that sets them
+    without restoring them leaks into the next test — which is exactly how the
+    `--add-dir` flag ended up in an assertion that predates it.
+    """
+    saved = (
+        orchestrator._DISPATCH_ROLE.get(),
+        orchestrator._DISPATCH_ATTEMPT.get(),
+        orchestrator._DISPATCH_LOOP_DIR.get(),
+    )
+    try:
+        yield
+    finally:
+        orchestrator._DISPATCH_ROLE.set(saved[0])
+        orchestrator._DISPATCH_ATTEMPT.set(saved[1])
+        orchestrator._DISPATCH_LOOP_DIR.set(saved[2])

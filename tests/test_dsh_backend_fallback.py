@@ -13,6 +13,8 @@ These tests pin the two halves of the fix:
 
 from __future__ import annotations
 
+import pytest
+
 import importlib.util
 
 from loop_kit import orchestrator
@@ -63,3 +65,24 @@ def test_probe_targets_the_sdk_module_name(monkeypatch):
     monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
     orchestrator._dsh_sdk_available()
     assert seen == ["deepseek_harness"]
+
+@pytest.fixture(autouse=True)
+def _reset_dispatch_context():
+    """Isolate the dispatch ContextVars between tests.
+
+    `_DISPATCH_ROLE` / `_DISPATCH_ATTEMPT` / `_DISPATCH_LOOP_DIR` are published by
+    the real dispatch loop and read by `_build_dsh_command`. A test that sets them
+    without restoring them leaks into the next test — which is exactly how the
+    `--add-dir` flag ended up in an assertion that predates it.
+    """
+    saved = (
+        orchestrator._DISPATCH_ROLE.get(),
+        orchestrator._DISPATCH_ATTEMPT.get(),
+        orchestrator._DISPATCH_LOOP_DIR.get(),
+    )
+    try:
+        yield
+    finally:
+        orchestrator._DISPATCH_ROLE.set(saved[0])
+        orchestrator._DISPATCH_ATTEMPT.set(saved[1])
+        orchestrator._DISPATCH_LOOP_DIR.set(saved[2])
