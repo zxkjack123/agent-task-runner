@@ -46,6 +46,16 @@
 | G11 并发上限 | run_count(conn)<ATR_MAX_CONCURRENT 才选下一卡，环境变量默认值为1 | B:132<!-- anchor: {"id": "assign:_MAX_CONCURRENT", "offset": 0, "width": 0} -->。D:713–717<!-- anchor: {"text": "    while run_count(conn) < _MAX_CONCURRENT:", "offset": 0, "width": 4} --> | 无拒因，当前 tick 不选卡 | 未核实超限单卡。T-5356 的外部并发误归因不是此门失效 | 等槽位。不得把提高上限当作同仓并行许可 |
 | G12 task_id 单飞 | 同 task_id 已有 queued/running/blocked_deps 行则不再入队 | B:3841–3863<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 22} --> | enqueue_task: T-… 已有活跃队列行 | #5511 实现背景，未核实重复运行卡号 | 复用/排查已有队列行，不通过新 UUID 重投 |
 
+### G1 的静默跳过陷阱：`auto_task` 不是授权信号
+
+G1 是本文唯一**只返回 `False` 而不产出拒因文本**的门。其余各门拒派时都留一句可检索的话，G1 不留，所以「卡没被派发」在日志里永远看不出来。踩在这个静默面上的最常见写法是 `auto_task`：
+
+- **判据**：信号标签集合是 `_AUTO_SIGNAL_TAGS = frozenset({"autonomous", "auto"})`（B:3783<!-- anchor: {"id": "assign:_AUTO_SIGNAL_TAGS", "offset": 0, "width": 0} -->）。`_parse_tags` 按逗号切分后**逐 token 精确匹配**，所以 `auto_task`、`auto-task`、`AUTO` 都不是信号标签——下划线是另一个词。
+- **现象**：卡在 PM 里 tags/notes/workspace 全都正常，`should_enqueue_task()` 却返回 `False`，`auto_task_queue` 里永远不出现该 `task_id`，且没有任何错误行、没有 `failed` 记录、没有排队行。看队列只会得出「dispatcher 没干活」，看卡只会得出「卡是好的」，两者都指向错误方向。
+- **一步确诊**（不猜，直接问函数）：读 tags 后调用 `should_enqueue_task()` 并打印 `signal_hit` 与 `exclusion_hit`——`signal_hit` 为空即本例。
+- **修法**：在 tags 里**同时**保留 `auto`（`auto_task` 留着当检索用，不冲突）。**不要**把 `auto_task` 加进 `_AUTO_SIGNAL_TAGS`：渠道同步卡（email/wechat）若被人手工补过 `auto_task`，一放宽就会开始自动派发。
+- **真实反例（2026-12-08 实测，T-6135）**：原 tags 含 `auto_task` 不含 `auto`，G1 静默 `False`；补 `auto` 后同一 tick 内由 dispatcher 自身入队（`id=287`，12:06:24），人为插入 0 行。这说明 G1 本身工作正常，缺陷在**卡的标签写法**与**拒因不可见**两处，不在门的判据。
+
 ### 每道门治的是什么病
 
 - **G1**：隔离无授权信号、渠道同步、他人承担与信息不足任务。尚无已核实的具体拒绝卡，不能借 T-5503 充数（B:3787–3807<!-- anchor: {"id": "def:should_enqueue_task", "offset": 0, "width": 20} -->）。
