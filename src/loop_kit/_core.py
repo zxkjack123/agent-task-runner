@@ -3255,11 +3255,14 @@ def _opencode_parse_event(role: str, backend: str, line: str) -> str | None:
 
 
 # ── dsh backend (PM #2665) ────────────────────────────────────────────
-# The dsh CLI headless runner is NOT installed in the pilot environment
-# (probe T0.1, docs/dsh-pilot-probe.md). The functions below document the
-# CLI fallback shape for future enablement; the pilot dispatches exclusively
-# through the SDK path (_run_dsh_sdk_dispatch, registered as the 4th slot
-# run_fn).
+# Two dispatch paths share this backend. `_run_dsh_sdk_dispatch` is registered
+# as the 4th registry slot (`run_fn`) and handles hosts where the
+# `deepseek_harness` package is importable; `_build_dsh_command` builds the
+# `dsh --profile headless` subprocess command and is the ACTIVE path when the
+# SDK is absent (`_dsh_sdk_available` gates the choice). The CLI path is the
+# one verified end-to-end on the reference host (2026-12-03, PM #5503) and it
+# also enforces the workspace `.env` guard; the SDK path is retained for hosts
+# that ship the package.
 
 # PM #3379: provider fallback chain. Built-in channel table maps a channel id
 # to its base_url and the env var name holding its api key. The chain order
@@ -3567,11 +3570,60 @@ def _resolve_dsh_exe(backend: str) -> str:
 
 
 def _dsh_parse_event(role: str, backend: str, line: str) -> str | None:
+    """Summarize one dsh `--json` line into a human-readable stream entry.
+
+    ``dsh --profile headless --json`` emits one JSON object per line. Before
+    this parser the dispatcher treated every raw line as a message, so the feed
+    showed the whole envelope (``Message: {"type": "session", ...}``) and the
+    assistant text was buried inside it. Parse the documented 0.2.x shapes
+    (``session``/``text``/``thinking``/``final``/``status``/``error``) and keep
+    the plain-text fallback for interleaved launcher noise, which is not JSON.
+    """
     _ = backend
     text = line.strip()
     if not text:
         return None
-    return f"[{role}] Message: {_truncate_summary_text(text)}"
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return f"[{role}] Message: {_truncate_summary_text(text)}"
+    if not isinstance(payload, dict):
+        return f"[{role}] Message: {_truncate_summary_text(text)}"
+    event_type = payload.get("type")
+    if event_type == "session":
+        session_id = payload.get("sessionId")
+        if isinstance(session_id, str) and session_id.strip():
+            return f"[{role}] Session: {session_id.strip()}"
+        return f"[{role}] Session started"
+    if event_type == "text":
+        body = payload.get("text")
+        if isinstance(body, str) and body.strip():
+            return f"[{role}] Message: {_truncate_summary_text(body)}"
+        return None
+    if event_type == "thinking":
+        # Reasoning is not transcript; echoing it would flood the feed.
+        return None
+    if event_type == "final":
+        body = payload.get("text")
+        if isinstance(body, str) and body.strip():
+            return f"[{role}] Message: {_truncate_summary_text(body)}"
+        return f"[{role}] Session completed"
+    if event_type == "status":
+        phase = payload.get("phase")
+        if isinstance(phase, str) and phase.strip():
+            phase = phase.strip()
+            if phase == "turn_start":
+                return f"[{role}] Turn started"
+            return f"[{role}] Status: {phase}"
+        return None
+    if event_type == "error":
+        detail = payload.get("message") or payload.get("error") or payload.get("text")
+        if isinstance(detail, str) and detail.strip():
+            return f"[{role}] Error: {_truncate_summary_text(detail)}"
+        return f"[{role}] Error"
+    if isinstance(event_type, str) and event_type.strip():
+        return f"[{role}] Event: {event_type.strip()}"
+    return None
 
 
 def _extract_dsh_usage_payload(events: object) -> dict[str, object]:

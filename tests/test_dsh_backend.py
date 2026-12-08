@@ -12,6 +12,7 @@ when neither exists, so a dead channel can never look like a green pass.
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -295,6 +296,65 @@ def test_dsh_parse_event_cli_shape() -> None:
     summary = orchestrator._dsh_parse_event("worker", "dsh", "final answer text\n")
     assert summary is not None and "final answer text" in summary
     assert orchestrator._dsh_parse_event("worker", "dsh", "   \n") is None
+
+
+# ── real 0.2.x NDJSON event parsing (T-5483) ──────────────────────────────
+# `dsh --profile headless --json` writes one JSON object per line. These pin the
+# parser against the documented shapes so the raw envelope never leaks into the
+# feed again (the pre-0.2.x behaviour was `Message: {"type": ...}` per line).
+
+
+def test_dsh_parse_event_ndjson_session_reports_id() -> None:
+    line = json.dumps({"type": "session", "sessionId": "session-abc", "cwd": "/tmp"})
+    assert orchestrator._dsh_parse_event("worker", "dsh", line) == "[worker] Session: session-abc"
+
+
+def test_dsh_parse_event_ndjson_text_is_the_message_body() -> None:
+    line = json.dumps({"type": "text", "text": "hello from dsh"})
+    summary = orchestrator._dsh_parse_event("worker", "dsh", line)
+    assert summary == "[worker] Message: hello from dsh"
+    assert '"type"' not in (summary or "")
+
+
+def test_dsh_parse_event_ndjson_final_carries_text() -> None:
+    line = json.dumps({"type": "final", "sessionId": "s", "text": "all done"})
+    assert orchestrator._dsh_parse_event("worker", "dsh", line) == "[worker] Message: all done"
+
+
+def test_dsh_parse_event_ndjson_final_without_text_reports_completion() -> None:
+    line = json.dumps({"type": "final", "sessionId": "s"})
+    assert orchestrator._dsh_parse_event("worker", "dsh", line) == "[worker] Session completed"
+
+
+def test_dsh_parse_event_ndjson_thinking_is_skipped() -> None:
+    line = json.dumps({"type": "thinking", "text": "internal reasoning"})
+    assert orchestrator._dsh_parse_event("worker", "dsh", line) is None
+
+
+def test_dsh_parse_event_ndjson_status_maps_turn_start() -> None:
+    line = json.dumps({"type": "status", "phase": "turn_start", "turn": 1})
+    assert orchestrator._dsh_parse_event("worker", "dsh", line) == "[worker] Turn started"
+
+
+def test_dsh_parse_event_ndjson_error_is_named() -> None:
+    line = json.dumps({"type": "error", "message": "provider rejected the request"})
+    assert orchestrator._dsh_parse_event("worker", "dsh", line) == (
+        "[worker] Error: provider rejected the request"
+    )
+
+
+def test_dsh_parse_event_unknown_type_names_the_event_not_the_raw_json() -> None:
+    line = json.dumps({"type": "tool_use", "name": "bash"})
+    summary = orchestrator._dsh_parse_event("worker", "dsh", line)
+    assert summary == "[worker] Event: tool_use"
+    assert "{" not in (summary or "")
+
+
+def test_dsh_parse_event_malformed_json_falls_back_to_plain_text() -> None:
+    line = 'not json {"type": "text"}'
+    assert orchestrator._dsh_parse_event("worker", "dsh", line) == (
+        "[worker] Message: not json {\"type\": \"text\"}"
+    )
 
 
 # ── usage payload extraction (PM #3371 T1.1) ─────────────────────────────

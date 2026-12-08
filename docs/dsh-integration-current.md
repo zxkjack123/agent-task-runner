@@ -2,6 +2,19 @@
 
 核查日期：2026-12-08。本文取代 `docs/dsh-*.md` 历史文档作为当前入口事实源；旧文档降级为历史证据，保留正文，不再把其试点结论当作当前状态。代码仍是派发行为的依据；本文不改变代码中的构建 pin 或权限策略。
 
+## 选型结论（D2，2026-12-08）
+
+原始卡 T-5483 要求先由用户裁决 D2（方案① `dsh headless` 子进程/ACP vs 方案② in-process SDK 升级），卡内不得自选。裁决结果记录在 PM #5483 notes「关闭依据（2026-12-08）」：本卡按「子进程路线可用」达成关闭，SDK 路径实测另需新卡。本文只复述该记录，不新增选择。
+
+- **选定：方案① —— `dsh --profile headless` 子进程路线。** 理由：①本机 `.venv` 不可导入 `deepseek_harness`（`find_spec` → None），CLI 子进程是当前唯一真实跑通的路径；②该路径在 2026-12-08 的两张真实卡上完成 worker → reviewer → 终局回写（见下节），并自带工作区 `.env` 守卫与项目 profile（presets/skills/MCP 挂载）；③不需要把平台绑定的 SDK runtime binary 装进 `.venv`。
+- **未采用（本轮不选）：方案② —— in-process SDK 升级。** 理由：①本机 SDK 未安装，SDK 路径从未真实运行，没有可用性证据；②SDK 路径绕过项目 profile 与工作区 `.env` 守卫，与 ATR 使用 dsh 的目的相悖；③成本更高（平台 runtime binary + 版本对齐）。该方案未被永久否决——`pyproject.toml` 的 `[project.optional-dependencies].dsh` 保留为将来另立卡验证的入口；「已声明可选依赖」不等于「已验证」。
+- **明确未验证项**：CLI 与 SDK 两条路线能力是否等价，无证据；按 PM #5483 关闭依据，SDK 路径实测另需新卡，不并入本项「已完成」。
+
+## 事件解析与 resume 对齐（2026-12-08）
+
+- 事件解析：`_dsh_parse_event()` 解析 `dsh --json` 的 0.2.x NDJSON 事件（`session` / `text` / `thinking` / `final` / `status` / `error`），不再把整行 JSON 当作 `Message`；非 JSON 的启动器噪声保留纯文本回退。
+- resume：首轮从 NDJSON 的 `session` / `final` 行回读 session id（`_extract_dsh_session_id`），下一轮以 `--session-id <id>` 重放；不预分配 id，因为 headless 拒绝未持久化的 id（`session "<id>" does not exist`）。
+
 ## 当前派发通道
 
 - SDK 可用性门是 [`_dsh_sdk_available()`](../src/loop_kit/_core.py#L3531-L3549)：用 `importlib.util.find_spec("deepseek_harness")` 判断 SDK 能否导入，不以 CLI 是否安装代替 SDK 判定。
