@@ -907,11 +907,39 @@ _DSH_SMOKE_TIMEOUT_SEC = 40
 _DSH_RUNTIME_MISSING_TOKEN = "DSH-RUNTIME-MISSING"
 
 
-def _run_dsh_cli_smoke(argv: list[str], actual_cwd: Path) -> None:
-    """Run the real dsh CLI once; a red exit is a real failure, not a skip."""
+def _dsh_assistant_text(stdout: str) -> str:
+    """Collect assistant text from real ``dsh --json`` NDJSON output.
+
+    A zero exit code alone does not prove a turn produced an answer: a launcher
+    that boots and exits cleanly without a ``text``/``final`` body would pass a
+    return-code-only assertion. Callers assert this is non-empty.
+    """
+    bodies: list[str] = []
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") not in {"text", "final"}:
+            continue
+        body = event.get("text")
+        if isinstance(body, str) and body.strip():
+            bodies.append(body.strip())
+    return "\n".join(bodies)
+
+
+def _run_dsh_cli(cmd: list[str], stdin_text: str, actual_cwd: Path) -> str:
+    """Run one dsh CLI command over a real subprocess; return its stdout."""
+    assert cmd[-1] == "-", f"prompt must travel over stdin, got {cmd!r}"
+    assert "--profile" in cmd and "headless" in cmd, f"wrong profile route: {cmd!r}"
+    assert "--json" in cmd, f"NDJSON/resume route requires --json: {cmd!r}"
     try:
         completed = subprocess.run(
-            argv,
+            cmd,
+            input=stdin_text,
             cwd=str(actual_cwd),
             capture_output=True,
             text=True,
@@ -919,10 +947,28 @@ def _run_dsh_cli_smoke(argv: list[str], actual_cwd: Path) -> None:
             check=False,
         )
     except FileNotFoundError as exc:  # DSH_BACKEND_CMD pointing nowhere
-        pytest.fail(f"dsh real smoke could not start {argv!r}: {exc}")
+        pytest.fail(f"dsh real smoke could not start {cmd!r}: {exc}")
     assert completed.returncode == 0, (
-        f"dsh real smoke failed: argv={argv!r} rc={completed.returncode} "
+        f"dsh real smoke failed: cmd={cmd!r} rc={completed.returncode} "
         f"stdout={completed.stdout[-400:]!r} stderr={completed.stderr[-400:]!r}"
+    )
+    return completed.stdout
+
+
+def _run_dsh_cli_smoke(exe: str, prompt: str, actual_cwd: Path) -> str:
+    """Build the production CLI argv and run it against the real executable."""
+    cmd, _sid, stdin_text = orchestrator._build_dsh_command(exe, prompt)
+    assert stdin_text == prompt
+    return _run_dsh_cli(cmd, stdin_text, actual_cwd)
+
+
+def _assert_dsh_smoke_response(stdout: str) -> None:
+    assistant = _dsh_assistant_text(stdout)
+    assert "pong" in assistant.lower(), (
+        f"dsh exited 0 but produced no assistant response (stdout={stdout[-600:]!r})"
+    )
+    assert orchestrator._extract_dsh_session_id(stdout), (
+        f"dsh produced no resumable session id (stdout={stdout[-600:]!r})"
     )
 
 
@@ -961,17 +1007,77 @@ def test_dsh_real_runtime_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
                 f"dsh SDK smoke failed: rc={returncode} "
                 f"stdout={stdout[-400:]!r} stderr={stderr[-400:]!r}"
             )
+            assert stdout.strip(), "dsh SDK exited 0 without a final response"
             return
         else:
             reasons.append('deepseek_harness not installed (install with: uv pip install -e ".[dsh]")')
 
     if override:
-        argv = [*shlex.split(override), _DSH_SMOKE_PROMPT]
+        # `DSH_BACKEND_CMD` names the executable (e.g. `false` to force a red
+        # run); the argv itself still comes from the production builder.
+        exe = shlex.split(override)[0]
     else:
         dsh_exe = shutil.which("dsh")
         if dsh_exe is None:
-            reasons.append("dsh executable not on PATH (expected `dsh headless <task>`)")
+            reasons.append("dsh executable not on PATH (run `dsh --version` to confirm)")
             pytest.skip(f"{_DSH_RUNTIME_MISSING_TOKEN}: " + "; ".join(reasons))
-        argv = [dsh_exe, "headless", _DSH_SMOKE_PROMPT]
+        exe = dsh_exe
 
-    _run_dsh_cli_smoke(argv, tmp_path)
+    stdout = _run_dsh_cli_smoke(exe, _DSH_SMOKE_PROMPT, tmp_path)
+    _assert_dsh_smoke_response(stdout)
+
+
+def test_dsh_cli_route_end_to_end_with_stub_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production CLI route over a real subprocess, deterministic and offline.
+
+    The real-runtime smoke below skips when no dsh is reachable. This case keeps
+    the *selected route* covered in every environment: through the real
+    ``_agent_command`` (registry → ``LOOP_DSH_EXE`` resolution → production
+    builder) and a real subprocess it exercises argv shape, stdin transport,
+    NDJSON parsing, noise filtering and session read-back. Only the binary is a
+    stub; no production function or ``subprocess.run`` is mocked.
+    """
+    stub = tmp_path / "dsh"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        + r'''import json
+import sys
+
+argv = sys.argv[1:]
+if argv[:2] != ["--profile", "headless"] or argv[-1] != "-" or "--json" not in argv:
+    sys.stderr.write("unexpected argv: %r\n" % (argv,))
+    raise SystemExit(7)
+
+prompt = sys.stdin.read()
+if "pong" not in prompt:
+    raise SystemExit(8)
+
+print("launcher: composing headless profile", file=sys.stderr)
+print(json.dumps({"type": "session", "sessionId": "session-stub-1", "cwd": "/tmp"}))
+print(json.dumps({"type": "status", "phase": "turn_start", "turn": 1}))
+print(json.dumps({"type": "thinking", "text": "internal reasoning must stay out of the feed"}))
+print(json.dumps({"type": "text", "text": "pong"}))
+print(json.dumps({"type": "final", "sessionId": "session-stub-1", "reason": {"kind": "completed"}, "text": "pong"}))
+''',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    monkeypatch.setenv("LOOP_DSH_EXE", str(stub))
+    cmd, sid, stdin_text = orchestrator._agent_command("dsh", "Reply with the single word: pong")
+    assert sid is None
+    assert cmd[0] == str(stub)
+    stdout = _run_dsh_cli(cmd, stdin_text, tmp_path)
+
+    summaries = [
+        summary
+        for raw in stdout.splitlines()
+        if (summary := orchestrator._dsh_parse_event("worker", "dsh", raw)) is not None
+    ]
+    assert "[worker] Session: session-stub-1" in summaries
+    assert "[worker] Turn started" in summaries
+    assert "[worker] Message: pong" in summaries
+    assert not any('"type"' in summary for summary in summaries), "raw JSON envelope leaked into the feed"
+    assert not any("internal reasoning" in summary for summary in summaries), "thinking leaked into the feed"
+    assert orchestrator._extract_dsh_session_id(stdout) == "session-stub-1"
+    _assert_dsh_smoke_response(stdout)

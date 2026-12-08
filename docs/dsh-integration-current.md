@@ -1,6 +1,6 @@
 # ATR ↔ DSH 当前集成事实源
 
-核查日期：2026-12-08。本文取代 `docs/dsh-*.md` 历史文档作为当前入口事实源；旧文档降级为历史证据，保留正文，不再把其试点结论当作当前状态。代码仍是派发行为的依据；本文不改变代码中的构建 pin 或权限策略。
+核查日期：2026-12-08（round 2 增补真实 dispatch 四要素）。本文取代 `docs/dsh-*.md` 历史文档作为当前入口事实源；旧文档降级为历史证据，保留正文，不再把其试点结论当作当前状态。代码仍是派发行为的依据；本文不改变代码中的构建 pin 或权限策略。
 
 ## 选型结论（D2，2026-12-08）
 
@@ -24,7 +24,41 @@
 
 ## 当前真实闭环证据
 
-2026-12-08 的两张真实卡均由自动队列进入 ATR，完成 worker → reviewer → 终局回写，`outcome=approved`。出处是 PM `pm_task_get(task_id=6135)` 与 `pm_task_get(task_id=6371)` 的原始 notes（含 ATR-START、ATR-DONE 以及当日端到端验收记录），不是本次重新执行任务。
+### 沙箱外真实 dispatch 探针（2026-12-08，PM 队列）
+
+以下四项要素取自 PM 自动队列在宿主上实际跑过的两张卡（非本次补写、非模拟），两条命令都来自 `_build_dsh_command` 的生产 CLI 路线。ATR 把命令、exit code、session 与完整 NDJSON 输出写进同一份 dispatch 日志，该日志就是可读 transcript。
+
+| 要素 | Worker（T-6371） | Reviewer（T-6371） |
+|---|---|---|
+| 完整命令 | `/home/gw/.local/bin/dsh --profile headless --patch /home/gw/.dsh/atr/worker.patch.yml --json --add-dir /home/gw/opt/project_management/data/loop_runs/T-6371-b6c11f7a -`，prompt（31,549 字符）走 stdin | 同形命令，`--patch /home/gw/.dsh/atr/reviewer.patch.yml` |
+| exit code | 0 | 0 |
+| 输出形态 | NDJSON 135 行 / 65,562 B：`session`×1、`status`×44、`thinking`×19、`tool_call`×24、`tool_result`×24、`text`×1、`final`×1；首行 `session` 带 id `session-62fcc450-f1be-4a4c-a65c-1dd28b23104a`；`final.reason.kind=completed`，`final.text` 以“T-6371 完成…”开头 | NDJSON 30,935 B，同样 `session` 起、`final` 止；`session-95a9b083-a9fa-461a-b8e8-c88a26465f97` |
+| 耗时 | 99 s（04:50:00Z → 04:51:39Z） | 63 s（04:51:40Z → 04:52:43Z） |
+| transcript | `/home/gw/opt/project_management/data/loop_runs/T-6371-b6c11f7a/logs/worker_dispatch.log` | `/home/gw/opt/project_management/data/loop_runs/T-6371-b6c11f7a/logs/reviewer_dispatch.log` |
+
+同一 run 的 `logs/feed.jsonl` 另存 `dispatch_complete` 事件，可交叉核对上述 `returncode=0`、`stdout_len`、`session_id`，以及 `dispatch_start`→`dispatch_complete` 的时间戳。
+
+### 生产命令实时探针（2026-12-08，rc=0）
+
+为确认生产构造函数本身可跑，直接调用 `_build_dsh_command("/home/gw/bin/dsh", prompt)` 并执行其返回值。注意：本机 coding sandbox 内 `~/.dsh` 只读，dsh 的 profile boot 会因 EROFS 失败；本次把 `DSH_HOME` 指到可写副本、仍从真实工作区读取 provider 凭据完成。该重定向不等同宿主默认环境，因此不作为“沙箱外验收”的替代，只作为生产 argv 与解析链的实时证据。
+
+- 命令：`['/home/gw/bin/dsh', '--profile', 'headless', '--json', '-']`，prompt 经 stdin。
+- exit code：0；耗时 2,520 ms；stdout 642 B。
+- 输出形态：8 行 NDJSON，依次为 `session` / `status(turn_start)` / `status(step_start)` / `thinking` / `text="pong"` / `status(step_end, usage)` / `status(turn_end, completed)` / `final(text="pong")`；`_extract_dsh_session_id()` 读回 `session-309520b6-b9d8-4a1b-864d-05bd0488732d`。
+- transcript：`/home/gw/opt/project_management/data/loop_runs/T-5483-f71d5414/probe3.out`（随本轮 run 保留，未入库）；原文见下。
+
+```json
+{"type":"session","sessionId":"session-309520b6-b9d8-4a1b-864d-05bd0488732d","cwd":"/home/gw/opt/project_management"}
+{"type":"status","phase":"turn_start","turn":1}
+{"type":"status","phase":"step_start","turn":1,"step":1}
+{"type":"thinking","text":""}
+{"type":"text","text":"pong"}
+{"type":"status","phase":"step_end","turn":1,"step":1,"usage":{"inputTokens":223,"outputTokens":3,"cacheReadTokens":9344,"cacheWriteTokens":0,"totalTokens":9570}}
+{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}
+{"type":"final","sessionId":"session-309520b6-b9d8-4a1b-864d-05bd0488732d","reason":{"kind":"completed"},"text":"pong"}
+```
+
+总体结论来自两张真实卡（T-6135、T-6371）：均由自动队列进入 ATR，完成 worker → reviewer → 终局回写，`outcome=approved`。出处是 PM `pm_task_get(task_id=6135)` 与 `pm_task_get(task_id=6371)` 的原始 notes（含 ATR-START、ATR-DONE 以及当日端到端验收记录），不是本次重新执行任务。
 
 | 任务 | 原始记录中的可核验锚点 | 状态 |
 |---|---|---|
