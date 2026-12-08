@@ -1,3 +1,5 @@
+> **⚠️ pilot 期结论已过期（2026-11-12 归档）**：本文记录的是 ATR ↔ DSH 迁移试点期间的观测，不代表当前状态。当前唯一事实源见 [`docs/dsh-integration-current.md`](dsh-integration-current.md)。
+
 # dsh Backend 权限映射文档（PM #2665 T1.2）
 
 > ⚠️ **本试点是受控评估，不构成生产安全批准**。下文如实声明 opencode deny 规则与 dsh SDK 运行时组合之间的语义差距；「无运行时强制拦截」意味着越界调用只能被事后证据捕获，不提供事前阻断。

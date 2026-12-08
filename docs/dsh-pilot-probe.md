@@ -1,3 +1,5 @@
+> **⚠️ pilot 期结论已过期（2026-11-12 归档）**：本文记录的是 ATR ↔ DSH 迁移试点期间的观测，不代表当前状态。当前唯一事实源见 [`docs/dsh-integration-current.md`](dsh-integration-current.md)。
+
 # dsh SDK 环境探针报告（PM #2665 T4 试点 T0.1）
 
 - 日期：2026-09-05

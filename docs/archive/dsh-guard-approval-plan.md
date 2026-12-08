@@ -1,3 +1,5 @@
+> **⚠️ pilot 期结论已过期（2026-11-12 归档）**：本文记录的是 ATR ↔ DSH 迁移试点期间的观测，不代表当前状态。当前唯一事实源见 [`docs/dsh-integration-current.md`](../dsh-integration-current.md)。
+
 # dsh guard/approval 最小实现方案（PM #2665 follow-up 2 / #3359）
 
 - 日期：2026-09-05
