@@ -14059,6 +14059,8 @@ def _single_round_subprocess_cmd(
         "--artifact-timeout",
         str(config.artifact_timeout),
     ]
+    if config.cwd:
+        cmd.extend(["--cwd", str(config.cwd)])
     if config.require_heartbeat:
         cmd.append("--require-heartbeat")
     if config.auto_dispatch:
@@ -15922,7 +15924,9 @@ def _run_single_round(
     verification_raw = task_card.get("verification")
     verification_result: VerificationResult | None = None
     if isinstance(verification_raw, dict) and verification_raw.get("command"):
-        verification_result = _execute_verification_check(cast(VerificationSpec, verification_raw))
+        verification = cast(VerificationSpec, dict(verification_raw))
+        verification["cwd"] = str(verification.get("cwd") or config.cwd or ROOT)
+        verification_result = _execute_verification_check(verification)
         vstatus = "PASS" if verification_result["passed"] else "FAIL"
         print(f"  Verification: {vstatus} (exit={verification_result['exit_code']})")
 
@@ -16356,7 +16360,7 @@ def _run_multi_round_via_subprocess(
             try:
                 proc = subprocess.Popen(
                     cmd,
-                    cwd=str(ROOT),
+                    cwd=str(config.cwd or ROOT),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
