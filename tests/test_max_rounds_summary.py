@@ -74,3 +74,9 @@ def test_exhausted_outer_loop_publishes_failure(tmp_path, monkeypatch, stale_rep
     assert json.loads(outcome.read_text(encoding="utf-8")) == summary
     assert loop._load_state(paths=paths)["outcome"] == "max_rounds_exhausted"
     assert "max_rounds_exhausted" not in loop._TERMINAL_SUCCESS_OUTCOMES
+    # The exhausted outcome must also land in the per-task archive, so a later
+    # run (or a human) can still read what happened after .loop/summary.json is
+    # overwritten by the next claim.
+    archived = paths.archive / "T-6480" / "summary.json"
+    assert archived.exists(), "exhausted summary must be copied into the task archive"
+    assert json.loads(archived.read_text(encoding="utf-8")) == summary
