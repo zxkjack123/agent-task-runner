@@ -1416,6 +1416,7 @@ def _write_round_summary(
     paths: LoopPaths | None = None,
     exit_code: int = 0,
     decision: str = "",
+    review_origin: str = "",
     review_blocking: list[str] | None = None,
     worker_notes: str = "",
     duration_ms: int = 0,
@@ -1438,6 +1439,11 @@ def _write_round_summary(
     }
     if decision:
         payload["decision"] = decision
+    # 决策来源, 供下游 (PM/ATR bridge) 区分"独立评审裁决"与"worker 自评".
+    # 只标注 review_report 通道--self_report / 空值一律不写, 下游见到缺失即按
+    # 不可信处理 (fail-closed), 不要在这里给默认值.
+    if review_origin:
+        payload["review_origin"] = review_origin
     if review_blocking:
         payload["review_blocking"] = review_blocking
     if worker_notes:
@@ -17158,6 +17164,7 @@ def _single_round_handle_review_approved(
         review_non_blocking=cast(list[str], review.get("non_blocking_suggestions", [])),
         round_details=cast(list[dict], state.get("round_details", [])),
         decision=decision,
+        review_origin="review_report",
         worker_notes=str(work.get("notes", "")),
         duration_ms=int(work.get("duration_ms", 0)),
         knowledge_updates=knowledge,

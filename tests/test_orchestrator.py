@@ -17251,6 +17251,36 @@ class TestSummaryBudgetBlock:
         second = json.loads((tmp_path / ".loop" / "summary.json").read_text(encoding="utf-8"))
         assert second["budget"]["task_mode"] == "patch"
 
+    def test_summary_records_review_origin_only_when_given(self, monkeypatch, tmp_path) -> None:
+        """summary.json 的来源标记：给了才写，不给不补默认值。
+
+        下游 ATR bridge 按 fail-closed 处理缺失（见 project_management
+        tests/test_mark_done_genuine_approve.py），所以这里绝不能给默认值——
+        否则等于把"忘了标注"洗成"可信来源"。
+        """
+        _configure_loop_paths(monkeypatch, tmp_path)
+        common = dict(
+            task_id="T-RO1",
+            run_id="r",
+            outcome="approved",
+            round_num=1,
+            base_sha="b",
+            head_sha="h",
+            files_changed=[],
+            review_non_blocking=[],
+            round_details=[],
+        )
+        orchestrator._write_round_summary(**common, decision="approve")
+        plain = json.loads((tmp_path / ".loop" / "summary.json").read_text(encoding="utf-8"))
+        assert "review_origin" not in plain, "未标注来源时不得写默认值（下游按不可信处理）"
+
+        orchestrator._write_round_summary(
+            **common, decision="approve", review_origin="review_report"
+        )
+        tagged = json.loads((tmp_path / ".loop" / "summary.json").read_text(encoding="utf-8"))
+        assert tagged["review_origin"] == "review_report"
+        assert tagged["decision"] == "approve"
+
     def test_task_mode_feed_passthrough(self, monkeypatch, tmp_path) -> None:
         _configure_loop_paths(monkeypatch, tmp_path)
         events: list[tuple[str, str, dict]] = []
