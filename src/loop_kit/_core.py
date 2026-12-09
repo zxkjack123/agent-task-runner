@@ -1436,6 +1436,9 @@ def _write_round_summary(
         "review_non_blocking": review_non_blocking,
         "round_details": round_details,
         "exit_code": exit_code,
+        "reviewer_identity": _reviewer_dispatch_identity(
+            resolved_paths, task_id=task_id, run_id=run_id, round_num=round_num
+        ),
     }
     if decision:
         payload["decision"] = decision
@@ -4370,6 +4373,49 @@ def _startup_dsh_gate(args: object, paths: LoopPaths | None = None) -> int | Non
     return EXIT_DSH_BUILD_UNKNOWN if result.unprobeable else EXIT_DSH_BUILD_MISMATCH
 
 
+def _reviewer_patch_independence(patch: object) -> str:
+    """Classify the configured route; unknown or relative paths fail closed."""
+    if isinstance(patch, str) and Path(patch).is_absolute():
+        if Path(patch).name == "fallback.patch.yml":
+            return "fallback-same-family"
+        if Path(patch).name == "reviewer.patch.yml":
+            return "cross-family"
+    return "unknown"
+
+
+def _reviewer_dispatch_identity(
+    paths: LoopPaths, *, task_id: str, run_id: str, round_num: int
+) -> dict[str, object]:
+    """Read dispatcher-owned provenance, never fields supplied by the model.
+
+    Family labels describe the configured patch route, not verified weights.
+    Bind to the run and round so a previous success cannot certify a new review.
+    Within one round, later successful dispatches overwrite earlier successes;
+    failed attempts leave the last success intact (not per-dispatch binding).
+    """
+    unknown: dict[str, object] = {"patch": None, "independence": "unknown", "evidence": None}
+    try:
+        record = json.loads((paths.logs / "reviewer_identity.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return unknown
+    if not isinstance(record, dict) or any(
+        record.get(key) != value or value in (None, "")
+        for key, value in (("task_id", task_id), ("run_id", run_id), ("round", round_num))
+    ):
+        return unknown
+    identity = record.get("identity")
+    if not isinstance(identity, dict):
+        return unknown
+    derived = _reviewer_patch_independence(identity.get("patch"))
+    if identity.get("independence") != derived:
+        identity["warning"] = "stored independence disagrees with patch; recomputed from patch"
+        _log(f"Warning: reviewer identity {identity['warning']}", paths=paths)
+    identity["independence"] = derived
+    patch = identity.get("patch")
+    identity["patch_basename"] = Path(patch).name if isinstance(patch, str) and patch else None
+    return identity
+
+
 def _write_dispatch_log(
     role: str,
     cmd: list[str],
@@ -4380,8 +4426,9 @@ def _write_dispatch_log(
     resolved_paths = _resolve_paths(paths)
     _ensure_logs_dir(paths=resolved_paths)
     log = _dispatch_log_path(role, paths=resolved_paths)
+    timestamp = _ts()
     with open(log, "a", encoding="utf-8") as f:
-        f.write(f"[{_ts()}] role={role} returncode={result.returncode}\n")
+        f.write(f"[{timestamp}] role={role} returncode={result.returncode}\n")
         if session_id:
             f.write(f"session_id={session_id}\n")
         f.write(f"cmd={' '.join(cmd)}\n")
@@ -4398,6 +4445,33 @@ def _write_dispatch_log(
             if not redacted_stderr.endswith("\n"):
                 f.write("\n")
         f.write("-" * 60 + "\n")
+    if role == "reviewer" and result.returncode == 0:
+        # Capture the actual successful argv, not the requested route or the
+        # reviewer's self-report. Failed retries must not replace this record.
+        patch = None
+        if "--patch" in cmd:
+            index = cmd.index("--patch") + 1
+            if index < len(cmd):
+                patch = cmd[index]
+        basename = Path(patch).name if patch else None
+        independence = _reviewer_patch_independence(patch)
+        try:
+            state = json.loads(resolved_paths.state.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
+        _atomic_write_json(resolved_paths.logs / "reviewer_identity.json", {
+            "task_id": state.get("task_id"),
+            "run_id": state.get("run_id"),
+            "round": state.get("round"),
+            "identity": {
+                "patch": patch,
+                "patch_basename": basename,
+                "independence": independence,
+                "evidence": {"log_path": str(log.resolve()), "timestamp": timestamp},
+            },
+        })
 
 
 def _dispatch_failure_hint(
@@ -15992,6 +16066,9 @@ def _run_single_round(
     round_details.append(round_detail)
     state["round_details"] = round_details
     _atomic_write_json(resolved_paths.work_report, work)
+    review["reviewer_identity"] = _reviewer_dispatch_identity(
+        resolved_paths, task_id=task_id, run_id=run_id, round_num=round_num
+    )
     _atomic_write_json(resolved_paths.review_report, review)
 
     _phase_handler = _dispatch_single_round_phase("reviewer", decision)
