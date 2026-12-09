@@ -16470,6 +16470,39 @@ def _run_multi_round_via_subprocess(
         paths=resolved_paths,
     )
     _write_task_card_status(config.task_path, TASK_STATUS_BLOCKED, paths=resolved_paths)
+    # The outer loop owns exhaustion: no single-round child can publish it.
+    # Only use reports belonging to this run's last executed round; stale bus
+    # files must not be attributed to the terminal summary.
+    terminal_reports: list[dict] = []
+    for report_path in (resolved_paths.work_report, resolved_paths.review_report):
+        report = _read_json_if_exists(report_path)
+        if not (
+            isinstance(report, dict)
+            and report.get("task_id") == task_id
+            and report.get("run_id") == run_id
+            and report.get("round") == current_round
+        ):
+            report = {}
+        terminal_reports.append(report)
+    terminal_work, terminal_review = terminal_reports
+    _write_round_summary(
+        task_id=task_id,
+        run_id=run_id,
+        outcome=_RoundOutcome.MAX_ROUNDS_EXHAUSTED.value,
+        round_num=current_round or 0,
+        base_sha=base_sha,
+        head_sha=str(state.get("head_sha", "")),
+        files_changed=cast(list[str], terminal_work.get("files_changed", [])),
+        review_non_blocking=cast(list[str], terminal_review.get("non_blocking_suggestions", [])),
+        round_details=cast(list[dict], state.get("round_details", [])),
+        exit_code=EXIT_VALIDATION_ERROR,
+        decision=str(terminal_review.get("decision", "")),
+        review_origin="review_report" if terminal_review else "",
+        review_blocking=cast(list[str], terminal_review.get("blocking_issues", [])),
+        paths=resolved_paths,
+    )
+    _archive_task_summary(task_id, paths=resolved_paths)
+    _copy_outcome_file(config.outcome_file, paths=resolved_paths)
     print(f"\n  MAX ROUNDS ({config.max_rounds}) reached without approval.")
     print(f"  Last review decision: {last_decision}")
     print("  PM should re-evaluate task scope or split the task.")
