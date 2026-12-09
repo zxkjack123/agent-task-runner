@@ -15,7 +15,7 @@ def test_exhausted_outer_loop_publishes_failure(tmp_path, monkeypatch, stale_rep
     paths.dir.mkdir(parents=True)
     task = tmp_path / "task.json"
     task.write_text(json.dumps({"task_id": "T-6480", "goal": "human acceptance"}), encoding="utf-8")
-    monkeypatch.setattr(loop, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(loop, "_git_at", lambda *a, **kw: "base-sha")
     monkeypatch.setattr(loop, "_new_run_id", lambda: "run-6480")
     monkeypatch.setattr(loop, "_is_git_repo_root", lambda root: False)
     monkeypatch.setattr(loop, "_write_task_card_status", lambda *a, **kw: None)

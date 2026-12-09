@@ -16173,7 +16173,7 @@ def _run_multi_round_via_subprocess(
         _log(f"Loaded task card: {task_id}")
         _log(f"Goal: {task_card.get('goal', '<no goal>')}")
 
-        base_sha = _current_sha()
+        base_sha = _git_at(Path(config.cwd or ROOT), "rev-parse", "HEAD")
         _log(f"Base SHA: {base_sha}")
         run_id = _new_run_id()
         _set_feed_run_id(run_id)

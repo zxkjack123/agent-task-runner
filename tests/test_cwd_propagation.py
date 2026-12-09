@@ -2,6 +2,7 @@
 
 import json
 import shlex
+import subprocess
 import sys
 
 import pytest
@@ -68,6 +69,7 @@ def test_outer_popen_cwd(tmp_path, monkeypatch, configured):
     task = tmp_path / "task.json"
     task.write_text(json.dumps({"task_id": "T-6501", "goal": "cwd"}), encoding="utf-8")
     monkeypatch.setattr(loop, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(loop, "_git_at", lambda *a, **kw: "base-sha")
     monkeypatch.setattr(loop, "_is_git_repo_root", lambda root: False)
     for name in ("_write_task_card_status", "_prepare_bus_file", "_archive_bus_file", "_feed_event"):
         monkeypatch.setattr(loop, name, lambda *a, **kw: None)
@@ -86,3 +88,40 @@ def test_outer_popen_cwd(tmp_path, monkeypatch, configured):
             worktree_checked=True, paths=paths,
         )
     assert captured == [str(target if configured else tmp_path)]
+
+
+@pytest.mark.parametrize("configured", ["target", None, ""])
+def test_outer_base_sha_comes_from_task_repo(tmp_path, monkeypatch, configured):
+    dispatcher = tmp_path / "dispatcher"
+    target = tmp_path / "target"
+    _init_repo(dispatcher)
+    _init_repo(target)
+    # Different trees guarantee different commit identities, regardless of timestamp.
+    (target / "f").write_text("target content\n", encoding="utf-8")
+    subprocess.run(["git", "add", "f"], cwd=target, check=True)
+    subprocess.run(["git", "commit", "-qm", "target commit"], cwd=target, check=True)
+    heads = {
+        repo: subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        for repo in (dispatcher, target)
+    }
+    assert heads[dispatcher] != heads[target]
+    monkeypatch.chdir(dispatcher)
+    monkeypatch.setattr(loop, "ROOT", dispatcher)
+    paths = loop._build_loop_paths(dispatcher / ".loop")
+    paths.dir.mkdir(parents=True)
+    task = dispatcher / "task.json"
+    task.write_text(json.dumps({"task_id": "T-6501", "goal": "base sha routing"}), encoding="utf-8")
+    for name in ("_write_task_card_status", "_prepare_bus_file", "_archive_bus_file", "_feed_event"):
+        monkeypatch.setattr(loop, name, lambda *a, **kw: None)
+
+    def child(*args, **kwargs):
+        raise _StopRound
+
+    monkeypatch.setattr(loop, "_single_round_subprocess_cmd", child)
+    with pytest.raises(_StopRound):
+        loop._run_multi_round_via_subprocess(
+            config=loop.RunConfig(task_path=str(task), cwd=str(target) if configured else configured),
+            worktree_checked=True, paths=paths,
+        )
+    expected = heads[target if configured else dispatcher]
+    assert loop._load_state(paths=paths)["base_sha"] == expected

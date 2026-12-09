@@ -6273,6 +6273,7 @@ def test_outer_loop_propagates_worker_noop_evidence_gating_flag(tmp_path: Path, 
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
 
     calls: list[list[str]] = []
 
@@ -8813,6 +8814,7 @@ def test_outer_loop_spawns_single_round_subprocess(tmp_path: Path, monkeypatch) 
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
 
     calls: list[list[str]] = []
 
@@ -8885,6 +8887,7 @@ def test_outer_loop_propagates_worker_noop_as_success_flag(tmp_path: Path, monke
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
 
     calls: list[list[str]] = []
 
@@ -8921,6 +8924,7 @@ def test_outer_loop_propagates_worker_noop_as_error_flag_even_with_env_override(
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
     monkeypatch.setenv("LOOP_WORKER_NOOP_AS_ERROR", "false")
 
     calls: list[list[str]] = []
@@ -8968,6 +8972,7 @@ def test_outer_loop_approved_status_is_written_back_to_source_task_card(tmp_path
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
 
     observed: dict[str, tuple[str | None, str | None]] = {}
 
@@ -9021,6 +9026,7 @@ def test_outer_loop_streams_single_round_subprocess_stdout_in_real_time(tmp_path
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
     monkeypatch.setattr(orchestrator, "_log", lambda msg: None)
 
     printed: list[str] = []
@@ -9104,6 +9110,7 @@ def test_outer_loop_terminates_live_subprocess_when_stream_collection_raises(tmp
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
     monkeypatch.setattr(orchestrator, "_log", lambda msg: None)
 
     proc = _FakeProc(stdout_lines=[], poll_ready_after=999_999)
@@ -9136,6 +9143,7 @@ def test_outer_loop_cleans_live_subprocess_between_rounds(tmp_path: Path, monkey
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
     monkeypatch.setattr(orchestrator, "_log", lambda msg: None)
     monkeypatch.setattr(orchestrator, "_collect_streamed_text_output", lambda *args, **kwargs: ("", "", 0))
 
@@ -9184,6 +9192,7 @@ def test_outer_loop_uses_state_as_contract(tmp_path: Path, monkeypatch) -> None:
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
     orchestrator.REVIEW_REPORT.write_text(
         json.dumps(
             {
@@ -9232,6 +9241,7 @@ def test_outer_loop_treats_legacy_review_done_as_terminal_approved(tmp_path: Pat
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
 
     calls: list[list[str]] = []
 
@@ -9269,6 +9279,7 @@ def test_outer_loop_treats_no_change_success_as_terminal_success(tmp_path: Path,
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
 
     calls: list[list[str]] = []
 
@@ -9305,6 +9316,7 @@ def test_outer_loop_continues_from_state_without_fresh_review_report(tmp_path: P
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
 
     calls: list[list[str]] = []
 
@@ -11550,6 +11562,7 @@ def test_run_multi_round_handles_sigterm_as_interrupted(tmp_path: Path, monkeypa
         lambda task_path, round_num=1, paths=None: ({"task_id": "T-919", "goal": "signal test"}, "T-919"),
     )
     monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+    monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
     monkeypatch.setattr(orchestrator, "_write_task_card_status", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_prepare_bus_file", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_archive_bus_file", lambda *args, **kwargs: None)
@@ -14793,6 +14806,7 @@ class TestSessionWatchdog:
         )
         monkeypatch.setattr(orchestrator, "_enforce_clean_worktree_or_exit", lambda allow_dirty: None)
         monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+        monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
         monkeypatch.setattr(orchestrator, "_write_task_card_status", lambda *args, **kwargs: None)
         monkeypatch.setattr(orchestrator, "_prepare_bus_file", lambda *args, **kwargs: None)
         monkeypatch.setattr(orchestrator, "_archive_bus_file", lambda *args, **kwargs: None)
@@ -14936,6 +14950,7 @@ class TestContextBudget:
         )
         monkeypatch.setattr(orchestrator, "_enforce_clean_worktree_or_exit", lambda allow_dirty: None)
         monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base-sha")
+        monkeypatch.setattr(orchestrator, "_git_at", lambda *a, **kw: "base-sha")
         monkeypatch.setattr(orchestrator, "_write_task_card_status", lambda *args, **kwargs: None)
         monkeypatch.setattr(orchestrator, "_prepare_bus_file", lambda *args, **kwargs: None)
         monkeypatch.setattr(orchestrator, "_archive_bus_file", lambda *args, **kwargs: None)
