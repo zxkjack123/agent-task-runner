@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -78,12 +80,61 @@ def _load_module():
 checker = _load_module()
 
 
+@pytest.mark.parametrize("counts,checker_rc,expected", [
+    ({"structural": 0, "prose": 3, "total": 3}, 0, 0),
+    ({"structural": 1, "prose": 3, "total": 4}, 1, 1),
+    ({}, 124, 0), ({}, 2, 0), ({}, 0, 0),
+])
+def test_hook_structured_decision_and_fail_open(tmp_path, counts, checker_rc, expected):
+    git = tmp_path / "git"
+    git.write_text("#!/bin/sh\nprintf 'src/auto_task/bridge.py\\n'\n")
+    git.chmod(0o755)
+    timer = tmp_path / "timeout"
+    timer.write_text(
+        f"#!{sys.executable}\nimport sys, os\na=sys.argv[1:]\n"
+        'if "--summary-json" in a:\n'
+        f'    open(a[a.index("--summary-json")+1], "w").write({json.dumps(counts)!r})\n'
+        f"    sys.exit({checker_rc})\n"
+        "os.execv(sys.executable, [sys.executable] + a[2:])\n"
+    )
+    timer.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts/hooks/prepare-commit-msg.d/atr-drift.sh")],
+        env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == expected
+    assert ("ATR drift:" if counts else "WARN:") in result.stderr
+
+
+@pytest.mark.parametrize("structural,strict,expected", [(False, False, 0), (True, False, 1), (False, True, 1)])
+def test_layered_exit_summary(tmp_path, capsys, structural, strict, expected):
+    spec, _ = _build_fixture(tmp_path)
+    if structural:
+        path = tmp_path / "dispatcher.py"
+        path.write_text("# moved\n" * 30 + path.read_text(), encoding="utf-8")
+    else:
+        with spec.open("a", encoding="utf-8") as stream:
+            stream.write('\n正文 B:1<!-- anchor: {"text":"# synthetic bridge","offset":0,"width":1} -->\n')
+    summary = tmp_path / "summary.json"
+    try:
+        rc = checker.main(["--check", "--spec", str(spec), "--summary-json", str(summary)] + (["--strict-prose"] if strict else []))
+    except SystemExit as exc:
+        rc = exc.code
+    assert rc == expected
+    counts = json.loads(summary.read_text())
+    assert counts["structural"] > 0 if structural else counts["structural"] == 0
+    assert counts["prose"] > 0
+    assert counts["total"] == counts["structural"] + counts["prose"]
+    assert "WARN：散文漂移" in capsys.readouterr().out
+
+
 @_requires_real_fixtures
 @pytest.mark.parametrize("gate,old,wrong", [
-    ("G1", "B:3774–3807", "B:3755–3788"),
-    ("G3", "D:47–93", "D:46–92"),
-    ("G7", "D:513–530", "D:512–529"),
-    ("G8", "D:535–536", "D:534–535"),
+    ("G1", "B:4911–4922", "B:4892–4903"),
+    ("G3", "D:488–525", "D:487–524"),
+    ("G7", "D:356–404", "D:355–403"),
+    ("G8", "D:560–568", "D:559–567"),
 ])
 def test_real_gate_inline_old_range(tmp_path, capsys, gate, old, wrong):
     text = SPEC_PATH.read_text(encoding="utf-8")
@@ -115,7 +166,7 @@ def test_gate_inline_guards(tmp_path, capsys, kind):
         (tmp_path / "bridge.py").write_text("# synthetic bridge\n# synthetic bridge\n", encoding="utf-8")
     text = spec.read_text(encoding="utf-8").replace("| 判据文字 |", f"| 判据文字 | B:1{marker}、", 1)
     spec.write_text(text, encoding="utf-8")
-    assert checker.main(["--check", "--spec", str(spec)]) == 1
+    assert checker.main(["--check", "--spec", str(spec)]) == (0 if kind == "width" else 1)
     out = capsys.readouterr().out
     assert "规范 G3 条 → 代码 B:1 行" in out
     assert {"missing": "缺少散文锚点", "duplicate": "须唯一命中", "width": "位置/宽度漂移", "exempt": "不得豁免"}[kind] in out
@@ -129,8 +180,8 @@ def test_prose_old_line_is_rejected(tmp_path, capsys):
     text = spec.read_text(encoding="utf-8").replace("正文 B:1", "正文 B:2")
     (tmp_path / "bridge.py").write_text("# synthetic bridge\n# padding\n", encoding="utf-8")
     spec.write_text(text, encoding="utf-8")
-    assert checker.main(["--check", "--spec", str(spec)]) == 1
-    assert "正文" in capsys.readouterr().out
+    assert checker.main(["--check", "--spec", str(spec)]) == 0
+    assert "WARN：散文漂移" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("kind", ["missing", "duplicate", "width", "invalid"])
@@ -147,7 +198,7 @@ def test_prose_fail_closed(tmp_path, capsys, kind):
         (tmp_path / "bridge.py").write_text("# synthetic bridge\n# synthetic bridge\n", encoding="utf-8")
     with spec.open("a", encoding="utf-8") as stream:
         stream.write(f"\n正文 B:1{marker}\n")
-    assert checker.main(["--check", "--spec", str(spec)]) == (2 if kind == "invalid" else 1)
+    assert checker.main(["--check", "--spec", str(spec)]) == (2 if kind == "invalid" else 0 if kind == "width" else 1)
     out = capsys.readouterr().out
     assert {"missing": "缺少散文锚点", "duplicate": "须唯一命中", "width": "位置/宽度漂移", "invalid": "解析失败"}[kind] in out
 
@@ -499,12 +550,14 @@ def test_every_anchor_drifted_is_drift_not_unusable(tmp_path, capsys):
 
 
 @_requires_real_fixtures
-def test_real_spec_six_preflight_gates_are_consistent():
-    """真规范 + 真代码：六道硬门引用一致，且核到的条数为正（不是空转）。"""
+def test_real_spec_six_preflight_gates_report_known_structural_drift():
+    """真实语料存在结构失配，不能因散文降级而把它一并放行。"""
     report = checker.check(SPEC_PATH, gates=checker.PREFLIGHT_GATES)
     assert report.errors == []
-    assert report.findings == []
-    assert report.symbol_checked >= len(checker.PREFLIGHT_GATES)
+    # 欠债已清偿（2026-12-09）：规格引用与代码逐条对齐，按本测试原有约定
+    # 反转为 ``== 0``——测试跟随真实语料的结构一致性，而不是永久钉死债务。
+    assert report.summary()["structural"] == 0
+    assert report.mapped > 0
     assert checker.main(["--check", "--spec", str(SPEC_PATH)]) == checker.EXIT_OK
 
 

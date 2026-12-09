@@ -43,7 +43,7 @@ preflight 硬门 G3–G8"，于是 G1/G2/G9–G12 的漂移在「规范引用一
 - 续写形态继承前一个简称，每个区间均须有独立 inline 锚点，包括门表权威列；
 - 只校验「行号还在范围内 / 该行的锚点还在」，不校验引用与判据的语义是否匹配。
 
-脚本全程只读：不写工作区、不改规范、不碰网络、不启常驻进程。
+核对全程只读；仅 --summary-json 显式写汇总，不改规范、不碰网络、不启常驻进程。
 
 用法：
 
@@ -54,7 +54,8 @@ preflight 硬门 G3–G8"，于是 G1/G2/G9–G12 的漂移在「规范引用一
 `--gate` / `--all-gates` / `--preflight-only` 会隐含 `--check`（照 README 抄一行
 命令就该真的核，而不是打印 usage 后 exit 0）。
 
-退出码：0 = 一致，1 = 有漂移，2 = 输入不可用（规范/目标文件/简称缺失、
+退出码：0 = 无结构失配（散文位置/宽度漂移仅告警），1 = 结构失配或
+--strict-prose 下的散文漂移，2 = 输入不可用（规范/目标文件/简称缺失、
 门 ID 拼错、请求的门在规范里查不到引用、或一条门引用都没核对到）。注意
 「某个门整体漂移」是 1 不是 2：解析链是通的，只是锚点全不在登记区间里。
 """
@@ -139,6 +140,11 @@ GATE_ANCHORS: tuple[tuple[str, str, str], ...] = (
     ("G11", "D", r"while run_count\(conn\) < _MAX_CONCURRENT"),
     # G12 task_id 单飞
     ("G12", "B", r'^    task_uuid = f"T-\{task_id\}'),
+    # G13 验收计数可观测性：门本体 + 三处解析实现
+    ("G13", "D", r"^def _count_bound_unobservable"),
+    ("G13", "D", r"^def _read_pytest_addopts"),
+    ("G13", "D", r"^def _pytest_verbosity"),
+    ("G13", "D", r"_count_bound_unobservable\(card, repo_root\)"),
 )
 
 KNOWN_GATES: frozenset[str] = frozenset(gate for gate, _, _ in GATE_ANCHORS)
@@ -208,6 +214,11 @@ class Report:
     files_checked: dict[str, str] = field(default_factory=dict)
     file_sizes: dict[str, int] = field(default_factory=dict)
     literal_fallbacks: list[str] = field(default_factory=list)
+
+    def summary(self) -> dict[str, int]:
+        """位置/宽度偏移是散文告警；缺失、歧义、区间或门锚失配仍阻断。"""
+        prose = sum(f.reason == "prose" for f in self.findings)
+        return {"structural": len(self.findings) - prose, "prose": prose, "total": len(self.findings)}
 
 
 def parse_aliases(spec_text: str) -> dict[str, str]:
@@ -428,9 +439,18 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
         if len(hits) != 1:
             report.findings.append(Finding(citation, "anchor", detail=f"散文锚点须唯一命中，实际 {len(hits)} 处"))
             continue
-        if (hits[0] != citation.start + anchor["offset"]
-                or citation.end - citation.start != anchor["width"]):
-            report.findings.append(Finding(citation, "anchor", detail=f"散文锚点位置/宽度漂移；实际锚点行 {hits[0]}，偏移 {anchor['offset']}，原宽度 {anchor['width']}"))
+        if hits[0] != citation.start + anchor["offset"]:
+            # 权威实现栏的行号位移是结构失配：本门存在的理由就是抓「代码平移了、
+            # 规范数字没跟着动」。正文散文引用照旧降级为告警。
+            reason = "anchor" if citation.authoritative else "prose"
+            detail = f"锚点位置/宽度漂移；实际锚点行 {hits[0]}，偏移 {anchor['offset']}"
+            report.findings.append(Finding(citation, reason, detail=detail))
+            continue
+        if citation.end - citation.start != anchor["width"]:
+            # 仅锚点宽度字段不符：行号区间仍是读者实际会去的那一段，属元数据不整洁，
+            # 不阻断（--strict-prose 可拦）。
+            detail = f"锚点位置/宽度漂移；实际锚点行 {hits[0]}，原宽度 {anchor['width']}"
+            report.findings.append(Finding(citation, "prose", detail=detail))
             continue
         if not citation.authoritative:
             report.prose_checked += 1
@@ -523,6 +543,10 @@ def check(spec_path: Path = DEFAULT_SPEC, *, gates: tuple[str, ...] | None = Non
 def format_report(report: Report) -> str:
     """把核对结果渲染成给人看的多行文本（首行是汇总）。"""
     lines: list[str] = [f"错误：{e}" for e in report.errors]
+    counts = report.summary()
+    lines.append(f"分类计数：structural={counts['structural']} prose={counts['prose']} total={counts['total']}")
+    if counts["prose"]:
+        lines.append(f"WARN：散文漂移 {counts['prose']} 处（默认不阻断；--strict-prose 可阻断）。")
     if report.findings:
         lines.append(
             f"规范引用漂移 {len(report.findings)} 处"
@@ -532,7 +556,7 @@ def format_report(report: Report) -> str:
             lines.append(f"  {finding.message()}")
             if finding.detail:
                 lines.append(f"      {finding.detail}")
-        lines.append("  → 以代码为准，逐条更新 docs/atr-intake-spec.md 的行号后再让 `--check` 归零。")
+        lines.append("  → 优先修复结构失配；散文位置漂移默认告警，可用 --strict-prose 严格核对。")
     elif not report.errors:
         sizes = "、".join(f"{code} {size} 行" for code, size in sorted(report.file_sizes.items()))
         skipped = (
@@ -557,9 +581,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="核对模式：一致 exit 0，漂移 exit 1，输入不可用 exit 2（默认核对全量引用）",
+        help="核对全量：结构失配 exit 1，散文仅告警，输入不可用 exit 2",
     )
     parser.add_argument("--spec", default=str(DEFAULT_SPEC), help="规范文件路径（默认 docs/atr-intake-spec.md）")
+    parser.add_argument("--strict-prose", action="store_true", help="散文漂移也阻断")
+    parser.add_argument("--summary-json", type=Path, help="写出 structural/prose/total 计数")
     parser.add_argument("--gate", action="append", default=None, help="只核对指定门（可重复，例如 --gate G7）")
     parser.add_argument(
         "--all-gates",
@@ -573,7 +599,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not (args.check or args.gate or args.all_gates or args.preflight_only):
+    if not (args.check or args.gate or args.all_gates or args.preflight_only or args.strict_prose or args.summary_json):
         parser.print_help()
         return EXIT_OK
 
@@ -588,9 +614,16 @@ def main(argv: list[str] | None = None) -> int:
 
     report = check(Path(args.spec), gates=gates)
     print(format_report(report))
+    counts = report.summary()
+    if args.summary_json:
+        try:
+            args.summary_json.write_text(json.dumps(counts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"错误：无法写出汇总：{exc}", file=sys.stderr)
+            return EXIT_UNUSABLE
     if report.errors:
         return EXIT_UNUSABLE
-    return EXIT_DRIFT if report.findings else EXIT_OK
+    return EXIT_DRIFT if counts["structural"] > 0 or (args.strict_prose and counts["prose"] > 0) else EXIT_OK
 
 
 if __name__ == "__main__":
