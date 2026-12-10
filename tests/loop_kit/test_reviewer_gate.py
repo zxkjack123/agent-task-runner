@@ -27,7 +27,21 @@ from loop_kit.reviewer import ALERT_REVIEWER_MUST_RUN, reviewer_skipped_by_outco
 
 @pytest.mark.parametrize(
     "head_ref",
-    ["<pending-commit>", "<PENDING-COMMIT>", "pending-commit", "<pending>", ""],
+    [
+        "<pending-commit>",
+        "<PENDING-COMMIT>",
+        "pending-commit",
+        "<pending>",
+        "",
+        # ``unresolved_head_reason`` matches by substring on purpose: a worker
+        # that has not committed yet may report the sentinel inside a longer
+        # string, and the module docstring scopes the check to "cannot name a
+        # reviewable commit" rather than "equals one of these literals".
+        # Equality matching would let an annotated sentinel reach git, throw on
+        # resolve, and skip the reviewer round exactly as in the T-4304 incident.
+        "still <pending-commit> — waiting on the suite",
+        "<pending-commit> (draft)",
+    ],
 )
 def test_pending_commit_sentinels_are_unreviewable(head_ref: str) -> None:
     reason = unresolved_head_reason(head_ref)
