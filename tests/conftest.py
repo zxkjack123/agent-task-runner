@@ -23,6 +23,22 @@ from loop_kit import orchestrator
 
 
 @pytest.fixture(autouse=True)
+def _isolate_dispatch_context():
+    """Restore the caller's routing context, including non-default values."""
+    variables = (
+        orchestrator._DISPATCH_ROLE,
+        orchestrator._DISPATCH_ATTEMPT,
+        orchestrator._DISPATCH_LOOP_DIR,
+    )
+    tokens = [(variable, variable.set(variable.get())) for variable in variables]
+    try:
+        yield
+    finally:
+        for variable, token in reversed(tokens):
+            variable.reset(token)
+
+
+@pytest.fixture(autouse=True)
 def _suppress_dsh_startup_banner(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the suite independent of the host's installed dsh build.
 
