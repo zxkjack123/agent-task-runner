@@ -11645,7 +11645,7 @@ def _scope_workspace_snapshot(repo_root: Path, paths: LoopPaths | None = None) -
         path = repo_root / name
         # ATR's own bus/log writes are not worker changes (including custom
         # loop directories). Do not rely on the repository ignoring .loop.
-        if path.absolute().is_relative_to(bus_dir.absolute()):
+        if (path.parent.resolve() / path.name).is_relative_to(bus_dir.resolve()):
             continue
         if path.is_symlink():
             content = b"link:" + os.fsencode(os.readlink(path))

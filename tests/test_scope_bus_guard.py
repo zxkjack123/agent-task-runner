@@ -1,5 +1,7 @@
 """Scope baseline failure, bus exclusion boundaries, and residual contracts."""
 
+import subprocess
+
 import pytest
 
 from loop_kit import orchestrator
@@ -124,3 +126,36 @@ def test_symlink_repository_identity_rejects_equal_bus(tmp_path, monkeypatch):
     enforce(other_bus)
     with pytest.raises(RuntimeError, match="scope bus directory must not equal or contain repo_root"):
         enforce(real)
+
+
+@pytest.mark.parametrize("explicit_paths", [False, True])
+def test_symlink_repo_snapshot_excludes_dirty_bus(tmp_path, explicit_paths):
+    real = tmp_path / "real"
+    (real / ".loop").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(real)], check=True)
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    # Real Git reports these untracked files as dirty; no worker writes the bus.
+    (real / ".loop" / "state.json").write_text('{"round": 1}\n', encoding="utf-8")
+    (real / "a.txt").write_text("worker change\n", encoding="utf-8")
+    for root in (real, link):
+        paths = orchestrator._build_loop_paths(root / ".loop") if explicit_paths else None
+        keys = list(orchestrator._scope_workspace_snapshot(root, paths))
+        assert not [k for k in keys if k.startswith(".loop/")]
+        assert keys == ["a.txt"]
+
+
+def test_snapshot_keeps_worker_symlink_pointing_into_bus(tmp_path):
+    real = tmp_path / "real"
+    (real / ".loop").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(real)], check=True)
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    (real / ".loop" / "state.json").write_text('{"round": 1}\n', encoding="utf-8")
+    (real / "evil").symlink_to(".loop/state.json")
+    for root in (real, link):
+        keys = list(orchestrator._scope_workspace_snapshot(root))
+        print(f"{root.name} keys={keys}")
+        assert "evil" in keys
+        assert not [k for k in keys if k.startswith(".loop/")]
+        assert keys == ["evil"]
