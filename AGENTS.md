@@ -46,8 +46,38 @@
 ## Validation Commands
 
 ```bash
-uv run ruff check src/loop_kit tests          # 0 errors (PM #2749)
+uv run ruff check src/loop_kit tests
 uv run python -m py_compile src/loop_kit/orchestrator.py
 uv run python -c "from loop_kit.orchestrator import *"
-uv run --group dev pytest                      # 806 passed / 1 skipped / 0 failed (PM #3617)
+uv run --group dev pytest
 ```
+
+**Grading is incremental against `HEAD`, never "all green" (T-6509).** This tree is red at `HEAD`:
+`ruff check src/loop_kit tests` reports hundreds of findings (326 of them RUF001/2/3 on CJK
+punctuation) and the full suite carries a handful of pre-existing failures. A criterion that says
+"0 errors" or "0 failed" grades every change red and tells you nothing about the change, so grade
+**what your diff adds**:
+
+```bash
+# lint: compare the same paths at HEAD against your worktree
+git show HEAD:<path> > /tmp/head_copy.py && uv run ruff check /tmp/head_copy.py   # vs: uv run ruff check <path>
+# a file that does not exist in HEAD has a baseline of 0 — the whole file is your diff
+# tests: name the files you touched
+uv run --group dev pytest -q tests/test_scope_rollback.py
+```
+
+Do **not** use `pytest --lf` as the criterion: `.pytest_cache/v/cache/lastfailed` persists failures
+across runs and only drops an entry once that test runs and passes again, so it lists tests that
+were red at some point rather than tests your diff made red. It tells you "this has been red
+before", which is not the question.
+
+Known-red inventory as of `95556a4` (2026-12-11, measured — a date-stamped snapshot, expected to
+drift; do not treat as a gate):
+
+| command | measured | note |
+|---|---|---|
+| `pytest -q` | 5 failed / 1167 passed / 1 skipped / 3 deselected | 4 in `tests/test_anchor_semantics.py`, 1 in `tests/test_intake_spec_drift.py` |
+| `ruff check src/loop_kit tests` | 337 errors | 326 are RUF001/2/3 CJK punctuation |
+
+If you fix part of that inventory, update the row — but never restore a hard-coded
+"0 errors" criterion.
