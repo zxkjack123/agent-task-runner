@@ -3160,10 +3160,11 @@ def _git_is_ancestor(
     descendant_ref: str,
     *,
     timeout: float | None = DEFAULT_GIT_TIMEOUT_SEC,
+    cwd: str | Path | None = None,
 ) -> bool:
     try:
         result = subprocess.run(
-            ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", ancestor_ref, descendant_ref],
+            ["git", "-C", str(cwd or ROOT), "merge-base", "--is-ancestor", ancestor_ref, descendant_ref],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -14313,6 +14314,7 @@ def _session_contract_invalidation_reason(
     *,
     task_id: str,
     round_num: int,
+    task_cwd: str | None = None,
 ) -> str | None:
     state_task_id = state.get("task_id")
     if isinstance(state_task_id, str) and state_task_id and state_task_id != task_id:
@@ -14343,7 +14345,10 @@ def _session_contract_invalidation_reason(
     expected_head = state_head_sha if state_head_sha is not None else state_base_sha
 
     try:
-        current_head = _current_sha()
+        if task_cwd:
+            current_head = _git_at(Path(task_cwd), "rev-parse", "HEAD")
+        else:
+            current_head = _current_sha()
     except RuntimeError as e:
         return f"unable to compare git contract to current HEAD: {e}"
 
@@ -14353,8 +14358,12 @@ def _session_contract_invalidation_reason(
     drift_kind = "diverged_or_rewritten"
     ancestry_error: str | None = None
     try:
-        expected_ancestor = _git_is_ancestor(expected_head, current_head)
-        current_ancestor = _git_is_ancestor(current_head, expected_head)
+        if task_cwd:
+            expected_ancestor = _git_is_ancestor(expected_head, current_head, cwd=task_cwd)
+            current_ancestor = _git_is_ancestor(current_head, expected_head, cwd=task_cwd)
+        else:
+            expected_ancestor = _git_is_ancestor(expected_head, current_head)
+            current_ancestor = _git_is_ancestor(current_head, expected_head)
         if expected_ancestor and not current_ancestor:
             drift_kind = "advanced_outside_contract"
         elif current_ancestor and not expected_ancestor:
@@ -14388,12 +14397,15 @@ def _resolve_session_resume_policy(
     task_id: str,
     round_num: int,
     max_session_rounds: int,
+    task_cwd: str | None = None,
 ) -> _SessionResumePolicyResult:
     state["sessions"] = _normalize_sessions_map(state.get("sessions"))
     sessions = cast(dict[str, dict[str, str | int]], state.get("sessions"))
     state_updated = False
     if sessions:
-        invalidation_reason = _session_contract_invalidation_reason(state, task_id=task_id, round_num=round_num)
+        invalidation_reason = _session_contract_invalidation_reason(
+            state, task_id=task_id, round_num=round_num, task_cwd=task_cwd,
+        )
         if invalidation_reason is not None:
             _log(f"Clearing dispatch sessions: {invalidation_reason}")
             if _clear_sessions(state):
@@ -14480,6 +14492,7 @@ def _auto_dispatch_role(
         task_id=task_id,
         round_num=round_num,
         max_session_rounds=config.max_session_rounds,
+        task_cwd=config.cwd,
     )
     if session_policy.state_updated:
         _save_state(current_state)

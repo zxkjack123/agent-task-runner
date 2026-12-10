@@ -125,3 +125,98 @@ def test_outer_base_sha_comes_from_task_repo(tmp_path, monkeypatch, configured):
         )
     expected = heads[target if configured else dispatcher]
     assert loop._load_state(paths=paths)["base_sha"] == expected
+
+
+def test_session_contract_uses_task_repo(tmp_path, monkeypatch):
+    dispatcher = tmp_path / "dispatcher"
+    target = tmp_path / "target"
+    for repo in (dispatcher, target):
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+             "commit", "--allow-empty", "-qm", repo.name], cwd=repo, check=True,
+        )
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
+    dispatcher_head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=dispatcher, text=True,
+    ).strip()
+    assert base != dispatcher_head
+    monkeypatch.setattr(loop, "ROOT", dispatcher)
+    state = {"task_id": "T-6534", "round": 2, "base_sha": base}
+    assert loop._session_contract_invalidation_reason(
+        state, task_id="T-6534", round_num=2, task_cwd=str(target),
+    ) is None
+    state["sessions"] = {"worker": {"backend": "dsh", "session_id": "session-6534", "started_round": 1}}
+    policy = loop._resolve_session_resume_policy(
+        state, role="worker", backend="dsh", task_id="T-6534", round_num=2,
+        max_session_rounds=0, task_cwd=str(target),
+    )
+    assert policy.resume_session_id == "session-6534"
+    assert policy.resume_status == "resume_hit"
+    assert policy.state_updated is False
+    subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+         "commit", "--allow-empty", "-qm", "advance"], cwd=target, check=True,
+    )
+    reason = loop._session_contract_invalidation_reason(
+        state, task_id="T-6534", round_num=2, task_cwd=str(target),
+    )
+    assert reason.startswith("git contract drift (advanced_outside_contract):")
+    assert "ancestry_check_error" not in reason
+
+
+@pytest.mark.parametrize("configured", [None, ""])
+def test_session_contract_single_repo_default(tmp_path, monkeypatch, configured):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    monkeypatch.setattr(loop, "ROOT", repo)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    state = {"task_id": "T-6534", "round": 2, "base_sha": base}
+    kwargs = {} if configured is None else {"task_cwd": configured}
+    assert loop._session_contract_invalidation_reason(
+        state, task_id="T-6534", round_num=2, **kwargs,
+    ) is None
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "-qm", "advance"], cwd=repo, check=True,
+    )
+    reason = loop._session_contract_invalidation_reason(
+        state, task_id="T-6534", round_num=2, **kwargs,
+    )
+    assert reason.startswith("git contract drift (advanced_outside_contract):")
+    state["head_sha"] = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True,
+    ).strip()
+    assert loop._session_contract_invalidation_reason(
+        state, task_id="T-6534", round_num=2, **kwargs,
+    ) is None
+    state["base_sha"] = ""
+    assert loop._session_contract_invalidation_reason(
+        state, task_id="T-6534", round_num=2, **kwargs,
+    ) == "missing base_sha in state contract (base_sha='')"
+
+
+@pytest.mark.parametrize("configured", [None, ""])
+def test_session_contract_default_preserves_current_sha_mock(monkeypatch, configured):
+    monkeypatch.setattr(loop, "_current_sha", lambda: "mock-head")
+    state = {"task_id": "T-6534", "round": 2, "base_sha": "mock-head"}
+    kwargs = {} if configured is None else {"task_cwd": configured}
+    assert loop._session_contract_invalidation_reason(
+        state, task_id="T-6534", round_num=2, **kwargs,
+    ) is None
+
+
+def test_auto_dispatch_passes_task_cwd(monkeypatch, tmp_path):
+    captured = []
+
+    def policy(state, **kwargs):
+        captured.append(kwargs.get("task_cwd"))
+        raise _StopRound
+
+    monkeypatch.setattr(loop, "_resolve_session_resume_policy", policy)
+    with pytest.raises(_StopRound):
+        loop._auto_dispatch_role(
+            "worker", "prompt", loop.RunConfig(task_path="x.json", auto_dispatch=True, cwd="/target/repo"),
+            "T-6534", 2, tmp_path / "report.json", state={},
+        )
+    assert captured == ["/target/repo"]
