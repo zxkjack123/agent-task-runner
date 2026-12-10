@@ -9356,6 +9356,8 @@ def _save_state(state: dict, paths: LoopPaths | None = None) -> None:
             "lane_state",
             "head_sha_history",
             "session_deadline_at",
+            "scope_workspace_baseline",
+            "scope_workspace_warning",
         )
         if previous_state is not None and all(previous_state.get(k) == state_to_save.get(k) for k in _STATE_CMP_KEYS):
             return
@@ -11613,6 +11615,50 @@ def _own_round_paths(
     return [p for p in changed if p not in foreign]
 
 
+def _scope_workspace_snapshot(repo_root: Path, paths: LoopPaths | None = None) -> dict[str, str]:
+    """Fingerprint dirty paths, including untracked files, before dispatch.
+
+    Git/I/O failures are errors, never an empty baseline. Index and worktree
+    content both count: a pre-existing dirty path edited again is this round's
+    change. Symlinks are hashed as links, not followed outside the repository.
+    Gitignored untracked files are not collected, so writes to them can escape scope detection.
+    """
+    bus_dir = (paths.dir if paths is not None else repo_root / ".loop").resolve()
+    resolved_root = repo_root.resolve()
+    # Otherwise --loop-dir . excludes the entire repository and silently disables
+    # the gate; observed with and without a baseline, neither emitting a warning.
+    if resolved_root.is_relative_to(bus_dir):
+        raise RuntimeError(f"scope bus directory must not equal or contain repo_root: {bus_dir}")
+
+    def git_output(*args: str) -> str:
+        return _git(*args) if repo_root == ROOT else _git_at(repo_root, *args)
+
+    def git_paths(*args: str) -> set[str]:
+        return set(filter(None, git_output(*args).split("\0")))
+
+    names = git_paths("diff", "--name-only", "--no-renames", "-z")
+    names |= git_paths("diff", "--cached", "--name-only", "--no-renames", "-z")
+    names |= git_paths("ls-files", "--others", "--exclude-standard", "-z")
+    snapshot: dict[str, str] = {}
+    for name in sorted(names):
+        path = repo_root / name
+        # ATR's own bus/log writes are not worker changes (including custom
+        # loop directories). Do not rely on the repository ignoring .loop.
+        if path.absolute().is_relative_to(bus_dir.absolute()):
+            continue
+        if path.is_symlink():
+            content = b"link:" + os.fsencode(os.readlink(path))
+        elif path.is_file():
+            content = b"file:" + path.read_bytes()
+        elif not path.exists():
+            content = b"missing:"
+        else:
+            raise RuntimeError(f"scope workspace snapshot unsupported path: {name}")
+        staged = git_output("ls-files", "--stage", "-z", "--", name)
+        snapshot[name] = hashlib.sha256(content + b"\0index:" + staged.encode("utf-8")).hexdigest()
+    return snapshot
+
+
 def _enforce_card_scope(
     *,
     state: dict,
@@ -11644,8 +11690,29 @@ def _enforce_card_scope(
     would flip seven existing orchestrator tests that pin "no change ⇒ not a scope
     failure". It needs its own card; the message text below is what makes the
     situation legible in the meantime.
+
+    Deleting a pre-existing untracked path leaves it absent from the current dirty set;
+    that deletion is not detected by the baseline comparison below.
     """
     own_round_paths = _own_round_paths(task_card, base_sha, head_sha, repo_root=repo_root)
+    # T-6351 A: detection only, not rollback. External workers can commit before
+    # this gate; serial mode runs on ROOT rather than an isolated worktree.
+    workspace_root = repo_root if repo_root is not None else ROOT
+    baseline = state.get("scope_workspace_baseline")
+    workspace = (_scope_workspace_snapshot(workspace_root, paths)
+                 if isinstance(baseline, dict) or (workspace_root / ".git").exists() else {})
+    if isinstance(baseline, dict):
+        own_round_paths = sorted(set(own_round_paths) | {
+            name for name, digest in workspace.items() if baseline.get(name) != digest
+        })
+    elif workspace or not (workspace_root / ".git").exists():
+        # Legacy/direct callers have no pre-dispatch snapshot. Do not attribute
+        # their existing dirt to this worker; committed scope checks still run.
+        warning = "scope workspace baseline absent; uncommitted paths not attributed: " + (", ".join(workspace) or "non-git ROOT")
+        state["scope_workspace_warning"] = warning
+        _log(warning)
+        if paths is not None:
+            _save_state(state, paths=paths)
     allowed_files = _allowed_files_from_in_scope(task_card.get("in_scope"))
     if not allowed_files and own_round_paths:
         _fail_with_state(
@@ -14978,6 +15045,23 @@ def _run_single_round(
         "sessions": sessions,
         "round_details": round_details,
     }
+    # Snapshot before any worker dispatch, persisted with the round state. An
+    # attempted snapshot that fails is a loud setup error, unlike legacy absence.
+    try:
+        if (ROOT / ".git").exists():
+            prepare_updates["scope_workspace_baseline"] = _scope_workspace_snapshot(ROOT, resolved_paths)
+        else:
+            prepare_updates["scope_workspace_baseline"] = None
+            warning = "scope workspace baseline absent: ROOT is not a git repository"
+            prepare_updates["scope_workspace_warning"] = warning
+            _log(warning)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        _fail_single_round(
+            outcome="scope_baseline_failure",
+            message=f"Cannot record pre-dispatch scope baseline: {exc}",
+            exit_code=EXIT_VALIDATION_ERROR,
+        )
+        return
     if state_head_sha:
         prepare_updates["head_sha"] = state_head_sha
     _apply_state_transition(

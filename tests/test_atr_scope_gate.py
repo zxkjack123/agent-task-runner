@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -56,7 +58,7 @@ def _make_repo(tmp_path: Path) -> Path:
     (repo / "src").mkdir()
     (repo / "docs" / "a.md").write_text("a\n", encoding="utf-8")
     (repo / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
-    _git(repo, "add", "-A")
+    _git(repo, "add", "--", "docs/a.md", "src/mod.py")
     _git(repo, "commit", "-qm", "base")
     return repo
 
@@ -67,7 +69,7 @@ def _commit_round(repo: Path, *, stray: bool) -> tuple[str, str]:
     (repo / "src" / "mod.py").write_text("x = 2\n", encoding="utf-8")
     if stray:
         (repo / "docs" / "stray.md").write_text("stray\n", encoding="utf-8")
-    _git(repo, "add", "-A")
+    _git(repo, "add", "--", "src/mod.py", *(["docs/stray.md"] if stray else []))
     _git(repo, "commit", "-qm", "round")
     return base, _git(repo, "rev-parse", "HEAD").strip()
 
@@ -444,3 +446,158 @@ def test_packet_without_card_is_reported_as_unknown_not_as_empty(tmp_path: Path)
 
     assert "<unknown" in section
     assert "Do not change any file" not in section
+
+
+def test_untracked_without_baseline_warns_without_deleting(tmp_path, monkeypatch):
+    repo = _make_repo(Path(tempfile.mkdtemp(dir=tmp_path)))
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    stray = repo / "outside.txt"
+    stray.write_text("existing or worker: unknown", encoding="utf-8")
+    state = {}
+    failures = _record_failures(monkeypatch)
+    orchestrator._enforce_card_scope(
+        state=state, task_card={"in_scope": ["src/mod.py"]},
+        base_sha=base, head_sha=base, repo_root=repo,
+    )
+    assert state.get("scope_workspace_warning"), "untracked scope blind spot must be visible"
+    assert not failures
+    assert stray.read_text(encoding="utf-8") == "existing or worker: unknown"
+
+
+@pytest.mark.parametrize("change", ["new", "same_path", "unchanged"])
+def test_workspace_baseline_distinguishes_worker_changes(tmp_path, monkeypatch, change):
+    repo = _make_repo(Path(tempfile.mkdtemp(dir=tmp_path)))
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    existing = repo / "outside.txt"
+    existing.write_text("other session", encoding="utf-8")
+    state = {"scope_workspace_baseline": orchestrator._scope_workspace_snapshot(repo)}
+    if change == "new":
+        (repo / "worker.txt").write_text("new", encoding="utf-8")
+    elif change == "same_path":
+        existing.write_text("worker changed", encoding="utf-8")
+    failures = _record_failures(monkeypatch)
+    orchestrator._enforce_card_scope(
+        state=state, task_card={"in_scope": ["src/mod.py"]},
+        base_sha=base, head_sha=base, repo_root=repo,
+    )
+    assert bool(failures) == (change != "unchanged")
+    if failures:
+        assert failures[0]["exit_code"] == orchestrator.EXIT_SCOPE_VIOLATION
+        assert failures[0]["outcome"] == "scope_violation"
+    if change != "same_path":
+        assert existing.read_text(encoding="utf-8") == "other session"
+    assert _git(repo, "rev-parse", "HEAD").strip() == base
+
+
+def test_scope_baseline_snapshot_failure_is_loud(tmp_path):
+    with pytest.raises(RuntimeError, match="git diff .* failed"):
+        orchestrator._scope_workspace_snapshot(tmp_path)
+
+
+def test_scope_non_git_root_warns_without_baseline_failure(tmp_path, monkeypatch):
+    failures = _record_failures(monkeypatch)
+    state = {}
+    orchestrator._enforce_card_scope(
+        state=state, task_card={"in_scope": ["src/mod.py"]},
+        base_sha="base", head_sha="base", repo_root=tmp_path,
+    )
+    assert "non-git ROOT" in state["scope_workspace_warning"]
+    assert not failures
+
+
+def test_scope_broken_git_repository_is_not_missing_baseline(tmp_path):
+    (tmp_path / ".git").mkdir()
+    with pytest.raises(RuntimeError, match="git diff .* failed"):
+        orchestrator._enforce_card_scope(
+            state={}, task_card={"in_scope": ["src/mod.py"]},
+            base_sha="base", head_sha="base", repo_root=tmp_path,
+        )
+
+
+def test_scope_snapshot_excludes_loop_bus_but_not_worker_files(tmp_path):
+    repo = _make_repo(Path(tempfile.mkdtemp(dir=tmp_path)))
+    paths = orchestrator._build_loop_paths(repo / "custom-bus")
+    paths.dir.mkdir()
+    paths.state.write_text("{}", encoding="utf-8")
+    (repo / "worker.txt").write_text("new", encoding="utf-8")
+    assert set(orchestrator._scope_workspace_snapshot(repo, paths)) == {"worker.txt"}
+
+
+def test_scope_untracked_failure_persists_state_and_summary(tmp_path):
+    repo = _make_repo(Path(tempfile.mkdtemp(dir=tmp_path)))
+    paths = _make_loop(tmp_path, {"task_id": "T-X", "in_scope": ["src/mod.py"]})
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    state = {"task_id": "T-X", "base_sha": base, "head_sha": base,
+             "round": 1, "status": "running",
+             "scope_workspace_baseline": orchestrator._scope_workspace_snapshot(repo)}
+    (repo / "worker.txt").write_text("new", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        orchestrator._enforce_card_scope(
+            state=state, task_card={"in_scope": ["src/mod.py"]},
+            base_sha=base, head_sha=base, repo_root=repo, paths=paths,
+        )
+    assert exc.value.code == 10
+    assert state["outcome"] == "scope_violation"
+    assert "worker.txt" in paths.state.read_text(encoding="utf-8")
+    summaries = list(paths.dir.rglob("summary.json"))
+    assert summaries, "scope failure must produce summary evidence"
+    assert any("worker.txt" in p.read_text(encoding="utf-8") for p in summaries)
+
+
+def _prepare_scope_baseline_round(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "existing.txt").write_text("pre-dispatch dirt", encoding="utf-8")
+    card = {"task_id": "T-X", "goal": "baseline guard", "in_scope": ["src/mod.py"]}
+    paths = _make_loop(tmp_path, card)
+    state = orchestrator._default_state("T-X", 1)
+    state.update(state="idle", base_sha="base")
+    orchestrator._save_state(state, paths=paths)
+    monkeypatch.setattr(orchestrator, "ROOT", repo)
+    monkeypatch.setattr(orchestrator, "_sync_task_card_to_bus", lambda *a, **kw: (card, "T-X"))
+    monkeypatch.setattr(orchestrator, "_enforce_dependencies_or_fail", lambda **kw: None)
+    monkeypatch.setattr(orchestrator, "_current_sha", lambda: "base")
+    monkeypatch.setattr(orchestrator, "_build_task_packet", lambda *a, **kw: {})
+    monkeypatch.setattr(orchestrator, "_worker_prompt", lambda *a, **kw: "worker prompt")
+    monkeypatch.setattr(orchestrator, "_reconcile_terminal_round", lambda **kw: None)
+    # Stop at the real adapter boundary, without launching any external worker.
+    adapter = Mock(side_effect=SystemExit(0))
+    monkeypatch.setattr(orchestrator, "_run_auto_dispatch", adapter)
+    config = orchestrator.RunConfig(task_path=str(paths.task_card), auto_dispatch=True)
+    return paths, config, adapter
+
+
+def test_single_round_persists_pre_dispatch_workspace_baseline(tmp_path, monkeypatch):
+    paths, config, adapter = _prepare_scope_baseline_round(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        orchestrator._run_single_round(config=config, round_num=1, single_round=True, paths=paths)
+    assert exc.value.code == 0
+    assert adapter.call_count == 1
+    saved = json.loads(paths.state.read_text(encoding="utf-8"))
+    baseline = saved.get("scope_workspace_baseline")
+    assert isinstance(baseline, dict)
+    assert "existing.txt" in baseline
+
+
+def test_single_round_snapshot_failure_prevents_worker_dispatch(tmp_path, monkeypatch):
+    paths, config, adapter = _prepare_scope_baseline_round(tmp_path, monkeypatch)
+    monkeypatch.setattr(orchestrator, "_scope_workspace_snapshot", Mock(side_effect=OSError("boom")))
+    with pytest.raises(SystemExit) as exc:
+        orchestrator._run_single_round(config=config, round_num=1, single_round=True, paths=paths)
+    assert adapter.call_count == 0
+    assert exc.value.code == orchestrator.EXIT_VALIDATION_ERROR
+    saved = json.loads(paths.state.read_text(encoding="utf-8"))
+    assert saved["state"] == "done"
+    assert saved["outcome"] == "scope_baseline_failure"
+
+
+def test_save_state_persists_baseline_when_only_baseline_changed(tmp_path):
+    paths = _make_loop(tmp_path)
+    state = orchestrator._default_state("T-X", 1)
+    state["scope_workspace_baseline"] = {"a.txt": "d1"}
+    orchestrator._save_state(state, paths=paths)
+    state["scope_workspace_baseline"] = {"a.txt": "d2"}
+    orchestrator._save_state(state, paths=paths)
+    saved = json.loads(paths.state.read_text(encoding="utf-8"))
+    assert saved["scope_workspace_baseline"] == {"a.txt": "d2"}
