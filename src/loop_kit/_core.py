@@ -11660,6 +11660,117 @@ def _scope_workspace_snapshot(repo_root: Path, paths: LoopPaths | None = None) -
     return snapshot
 
 
+def _preserve_before_rollback(
+    *, repo_root: Path, names: list[str], paths: LoopPaths | None = None,
+) -> str:
+    """Copy the current bytes of ``names`` into the bus dir before rewriting them.
+
+    T-6351 review (F1): uncommitted and untracked content has no git object, so a
+    rollback that overwrites a path destroys it irrecoverably — the round commit and
+    ORIG_HEAD do not hold it, and no dangling object does either. Production runs this
+    gate on a shared ROOT, where a human may have edited a path the round also
+    committed. Copy first, then rewrite.
+
+    Best effort by design: a backup failure must never block the rollback (leaving the
+    violation in place is worse), but it is named in the returned string and the feed
+    so the loss is legible instead of silent. The bus dir is excluded from
+    ``_scope_workspace_snapshot``, so these copies cannot leak into the next round's
+    attributed paths.
+
+    T-6351 review B1: the directory name carries a random suffix, not just a timestamp.
+    Two rollbacks inside the same wall-clock second would otherwise share one directory
+    and ``copy2`` would overwrite the first round's copy, so both rounds would report
+    ``saved=['own.txt']`` while only the second round's bytes survived.
+    """
+    stamp = f"{_ts().replace(':', '')}-{uuid.uuid4().hex[:12]}"
+    dest = _resolve_paths(paths).dir / "scope-rollback-backup" / stamp
+    saved: list[str] = []
+    failed: list[str] = []
+    for name in names:
+        src = repo_root / name
+        if not (src.is_file() or src.is_symlink()):
+            continue  # directories and absent paths hold no content of their own
+        out = dest / name
+        if not out.resolve().is_relative_to(dest.resolve()):
+            failed.append(name)  # a traversal in the name must not escape the bus dir
+            continue
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if src.is_symlink():
+                # Record the link itself; reading through it would copy the target.
+                out.write_text("link:" + os.readlink(src), encoding="utf-8")
+            else:
+                shutil.copy2(src, out)
+            saved.append(name)
+        except (OSError, shutil.Error):
+            failed.append(name)
+    if not saved and not failed:
+        return "pre_rollback_backup=absent"
+    report = f"pre_rollback_backup={dest} saved={sorted(saved)!r}"
+    if failed:
+        report += f" backup_failed={sorted(failed)!r}"
+    return report
+
+
+def _rollback_scope_paths(
+    *, base_sha: str, head_sha: str, own_round_paths: list[str],
+    repo_root: Path, paths: LoopPaths | None = None,
+) -> str:
+    """Undo only attributed paths; never reset a shared worktree or index.
+
+    The old HEAD in the feed and ORIG_HEAD provide recovery information. Ref
+    updates use compare-and-swap as an additional guard against concurrent commits.
+
+    T-6351 review residuals, both deliberate and reported rather than silent:
+
+    F1 (fixed): uncommitted content on an attributed path is copied to the bus dir
+    before being overwritten — it is in no git object, so the round commit, ORIG_HEAD
+    and the reflog cannot recover it.
+    F2 (accepted limit): when ``base..head`` also contains commits attributed to
+    another task, the whole rollback is skipped and the offending commit stays in
+    history. Rewinding across another agent's commits would erase their work, so the
+    gate reports ``rollback skipped: foreign committed paths present`` with base/head/
+    paths in the feed and fails the round anyway. This is the known case where the
+    round is failed but history is not rewritten; it needs a human to unwind.
+    """
+    detail = f"base_sha={base_sha} head_sha={head_sha} paths={own_round_paths!r}"
+    try:
+        pre_head = _git_at(repo_root, "rev-parse", "HEAD")
+        if head_sha != pre_head:
+            result = f"rollback skipped: HEAD changed to {pre_head}; {detail}"
+        elif set(_changed_paths_since(base_sha, head_sha, repo_root=repo_root)) - set(own_round_paths):
+            # Rewinding across another task's commits would silently erase work.
+            # F2: the violated round commit then stays in history; see the docstring.
+            result = f"rollback skipped: foreign committed paths present; {detail}"
+        else:
+            _log(f"rollback starting; recovery_head={pre_head}; {detail}", paths=paths)
+            _git_at(repo_root, "update-ref", "ORIG_HEAD", pre_head)
+            backup = _preserve_before_rollback(
+                repo_root=repo_root, names=list(own_round_paths), paths=paths,
+            )
+            _log(f"rollback backup; {backup}; {detail}", paths=paths)
+            for name in own_round_paths:
+                # Literal pathspecs prevent a filename containing glob syntax
+                # from restoring unrelated files. restore also removes additions.
+                literal = f":(literal){name}"
+                tracked = _git_at(repo_root, "ls-files", "--", literal)
+                existed = _git_at(repo_root, "ls-tree", "--name-only", base_sha, "--", literal)
+                if tracked or existed:
+                    _git_at(repo_root, "restore", f"--source={base_sha}",
+                            "--staged", "--worktree", "--", literal)
+                else:
+                    target = repo_root / name
+                    # Untracked round additions are files (snapshot contract).
+                    target.unlink(missing_ok=True)
+            _git_at(repo_root, "update-ref", "-m", "scope rollback", "HEAD", base_sha, pre_head)
+            result = f"rollback completed; ORIG_HEAD={pre_head}; {backup}; {detail}"
+    except (RuntimeError, OSError) as exc:
+        result = f"撤销失败 (rollback failed): {exc}; {detail}"
+    _log(result, paths=paths)
+    # The failure message blames only violations; the feed holds all restored paths.
+    return result.split(";", 1)[0]
+
+
 def _enforce_card_scope(
     *,
     state: dict,
@@ -11696,8 +11807,6 @@ def _enforce_card_scope(
     that deletion is not detected by the baseline comparison below.
     """
     own_round_paths = _own_round_paths(task_card, base_sha, head_sha, repo_root=repo_root)
-    # T-6351 A: detection only, not rollback. External workers can commit before
-    # this gate; serial mode runs on ROOT rather than an isolated worktree.
     workspace_root = repo_root if repo_root is not None else ROOT
     baseline = state.get("scope_workspace_baseline")
     workspace = (_scope_workspace_snapshot(workspace_root, paths)
@@ -11716,10 +11825,13 @@ def _enforce_card_scope(
             _save_state(state, paths=paths)
     allowed_files = _allowed_files_from_in_scope(task_card.get("in_scope"))
     if not allowed_files and own_round_paths:
+        rollback = _rollback_scope_paths(base_sha=base_sha, head_sha=head_sha,
+                                         own_round_paths=own_round_paths,
+                                         repo_root=workspace_root, paths=paths)
         _fail_with_state(
             state,
             outcome="scope_violation",
-            message=_scope_whitelist_empty_message(own_round_paths),
+            message=_scope_whitelist_empty_message(own_round_paths) + "\n" + rollback,
             exit_code=EXIT_SCOPE_VIOLATION,
             task_path=task_path,
             paths=paths,
@@ -11728,10 +11840,13 @@ def _enforce_card_scope(
     violations = _card_scope_violations(task_card, own_round_paths)
     if not violations:
         return
+    rollback = _rollback_scope_paths(base_sha=base_sha, head_sha=head_sha,
+                                     own_round_paths=own_round_paths,
+                                     repo_root=workspace_root, paths=paths)
     _fail_with_state(
         state,
         outcome="scope_violation",
-        message=_scope_violation_message(violations),
+        message=_scope_violation_message(violations) + "\n" + rollback,
         exit_code=EXIT_SCOPE_VIOLATION,
         task_path=task_path,
         paths=paths,
