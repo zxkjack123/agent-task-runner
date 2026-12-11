@@ -95,12 +95,47 @@ def _read_pids(path: Path, expected: int, *, timeout: float = 20.0) -> list[int]
     raise AssertionError(f"{path} never reported {expected} pids within {timeout:.0f}s")
 
 
+def _wait_for_group_leader(pid: int, *, timeout: float = 20.0) -> int:
+    """Wait until ``pid`` leads its own process group, then return that group id.
+
+    ``child.py`` records a grandchild's pid right after ``Popen`` returns, but the
+    grandchild only calls ``setsid()`` once the fresh interpreter has started
+    running it. ``_read_pids`` waits for the pid to *appear*, not for ``setsid``
+    to *finish*, so asserting ``getpgid(pid) == pid`` straight away is a race: on
+    a loaded machine the child is still in its parent's group and the assertion
+    fails with a mismatched pair (T-6510). Waiting here makes "the fixture has
+    escaped" a precondition of the test rather than an assertion inside it.
+
+    Returns the group id so the caller can also assert the escape is real.
+    """
+    deadline = time.monotonic() + timeout
+    last_seen = "unknown (process gone)"
+    while time.monotonic() < deadline:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            pgid = os.getpgid(pid)
+            last_seen = str(pgid)
+            if pgid == pid:
+                return pgid
+        time.sleep(0.02)
+    # Distinguish "still in its parent's group" from "died before breaking away".
+    raise AssertionError(
+        f"pid {pid} never became a process-group leader within {timeout:.0f}s "
+        f"(last observed pgid: {last_seen})"
+    )
+
+
 def _spawn_tree(
     tmp_path: Path,
     *,
     escape_setsid: bool = False,
     leader_lingers: bool = True,
 ) -> tuple[subprocess.Popen[str], list[int]]:
+    """Spawn launcher -> child -> grandchild and return the leader plus all pids.
+
+    Returns once the tree has *reported* its pids and, when ``escape_setsid`` is
+    set, once the grandchild is confirmed to lead its own group — otherwise the
+    caller would race the grandchild's ``setsid()`` (T-6510).
+    """
     launcher, child, grandchild = _write_tree_scripts(tmp_path)
     pids_path = tmp_path / "pids.json"
     proc = subprocess.Popen(
@@ -121,6 +156,9 @@ def _spawn_tree(
         encoding="utf-8",
     )
     pids = _read_pids(pids_path, 2 if not leader_lingers else 3)
+    if escape_setsid:
+        # Block until setsid() has actually taken effect, so no caller can race it.
+        _wait_for_group_leader(pids[-1])
     return proc, pids
 
 
@@ -184,6 +222,10 @@ def test_terminate_process_tree_kills_three_generations(tmp_path: Path) -> None:
         assert len(pids) == 3
         for pid in pids:
             assert _pid_alive(pid), f"expected pid {pid} alive before termination"
+        # Without the escape flag the grandchild stays in the leader's group — the
+        # mirror of the escapee test, so a fixture that ignores the flag is caught
+        # instead of silently making the escapee test vacuous.
+        assert os.getpgid(pids[-1]) == os.getpgid(proc.pid)
         # The middle generation is reachable from the leader before any kill.
         assert set(pids[1:]) <= set(iter_descendant_pids(proc.pid))
 
@@ -202,6 +244,8 @@ def test_terminate_process_tree_reaps_setsid_escapee(tmp_path: Path) -> None:
     proc, pids = _spawn_tree(tmp_path, escape_setsid=True)
     try:
         grandchild_pid = pids[-1]
+        # _spawn_tree already waited out the setsid() race (T-6510), so this is a
+        # property of the tree, not a race: the escapee leads its own group.
         assert os.getpgid(grandchild_pid) == grandchild_pid, "fixture must have escaped the group"
         assert os.getpgid(grandchild_pid) != os.getpgid(proc.pid)
 
