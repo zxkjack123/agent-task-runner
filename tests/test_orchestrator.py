@@ -1363,9 +1363,13 @@ def test_run_auto_dispatch_heartbeat_writer_writes_expected_payload(tmp_path: Pa
 
     heartbeat_data = json.loads(orchestrator._heartbeat_path("worker").read_text(encoding="utf-8"))
     assert heartbeat_data["task_id"] == "T-617"
-    assert heartbeat_data["round_num"] == 3
+    assert heartbeat_data["round"] == 3
     assert heartbeat_data["role"] == "worker"
-    assert isinstance(heartbeat_data["timestamp"], str)
+    assert isinstance(heartbeat_data["wall_utc"], str)
+    assert heartbeat_data["pid"] == os.getpid()
+    assert heartbeat_data["start_ticks"] > 0
+    assert heartbeat_data["seq"] > 0
+    assert heartbeat_data["source"] == "auto_dispatch"
     assert stop_event.wait_calls == [18.0]
 
 
@@ -1417,7 +1421,7 @@ def test_start_auto_dispatch_heartbeat_replaces_existing_thread_and_sets_daemon(
     assert created.started is True
     assert created.args[0] == "worker"
     assert created.args[1] is new_event
-    assert created.args[2] == pytest.approx(20.0)
+    assert created.args[2] == pytest.approx(30.0)
     assert created.args[3] == "T-617"
     assert created.args[4] == 1
     assert orchestrator._AUTO_DISPATCH_HEARTBEATS["worker"] == (new_event, created)

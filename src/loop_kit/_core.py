@@ -379,7 +379,8 @@ _CONTEXT_FILES_ALLOWED_ROOTS: tuple[str, ...] = ()
 
 DEFAULT_MAX_ROUNDS = 3
 POLL_INTERVAL_SEC = 1
-DEFAULT_HEARTBEAT_TTL_SEC = 30
+DEFAULT_HEARTBEAT_TTL_SEC = 120
+DEFAULT_HEARTBEAT_INTERVAL_SEC = 30
 DEFAULT_DISPATCH_TIMEOUT_SEC = 0
 DEFAULT_DISPATCH_ARTIFACT_TIMEOUT_SEC = 90
 DEFAULT_DISPATCH_RETRIES = 2
@@ -728,6 +729,10 @@ class RunConfig:
     task_path: str = field(default_factory=lambda: str(_resolve_paths().task_card))
     max_rounds: int = DEFAULT_MAX_ROUNDS
     timeout: int = 0
+    # When True, enforces liveness observation: a role whose heartbeat is missing
+    # or older than heartbeat_ttl is treated as gone on the _wait_for_file path.
+    # It does NOT auto-kill, and it does NOT cover dispatch paths that return an
+    # artifact directly (_dispatch_with_artifact_fallback bypasses _wait_for_file).
     require_heartbeat: bool = False
     heartbeat_ttl: int = DEFAULT_HEARTBEAT_TTL_SEC
     auto_dispatch: bool = False
@@ -1969,10 +1974,14 @@ def _rotate_log_file(
     path.replace(path.with_suffix(f"{path.suffix}.1"))
 
 
+_HEARTBEAT_IDENTITY_READY = threading.Event()
+
+
 def _set_feed_task_id(task_id: str | None) -> None:
     global _FEED_TASK_ID
     _FEED_TASK_ID = task_id
     if task_id is None:
+        _HEARTBEAT_IDENTITY_READY.clear()
         _set_feed_round(None)
         _set_feed_run_id(None)
 
@@ -2001,6 +2010,10 @@ def _set_feed_round(round_num: int | None) -> None:
 def _set_feed_run_id(run_id: str | None) -> None:
     global _FEED_RUN_ID
     _FEED_RUN_ID = _normalize_run_id(run_id)
+    if _FEED_TASK_ID and _FEED_RUN_ID:
+        _HEARTBEAT_IDENTITY_READY.set()
+    else:
+        _HEARTBEAT_IDENTITY_READY.clear()
 
 
 def _current_feed_run_id() -> str | None:
@@ -2178,12 +2191,66 @@ def _auto_dispatch_heartbeat_payload(
     task_id: str | None,
     round_num: int | None,
 ) -> dict[str, object]:
+    identity: dict[str, object] = {"identity_available": False}
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        # comm may contain spaces and parentheses; field 22 follows the final ')'.
+        start_ticks = int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+        if boot_id:
+            identity = {"identity_available": True, "boot_id": boot_id, "start_ticks": start_ticks}
+    except (OSError, ValueError, IndexError):
+        pass
     return {
-        "task_id": task_id,
-        "round_num": round_num,
+        "task_id": task_id if task_id is not None else _FEED_TASK_ID,
+        "run_id": _current_feed_run_id(),
+        "round": round_num if round_num is not None else _FEED_ROUND,
         "role": role,
-        "timestamp": _ts(),
+        "pid": os.getpid(),
+        **identity,
+        "monotonic_ns": time.monotonic_ns(),
+        "wall_utc": _ts(),
+        "source": "loop" if role == "orchestrator" else "auto_dispatch",
     }
+
+
+_HEARTBEAT_SEQUENCES: dict[str, int] = {}
+_HEARTBEAT_WRITE_LOCK = threading.Lock()
+
+
+def _write_heartbeat(role: str, task_id: str | None, round_num: int | None) -> None:
+    """30 s 拍 / 120 s TTL = 容许丢 3 拍; sequence is per producer/role.
+
+    Snapshots are atomic; the shared journal is locked across round processes.
+    Never mirror orchestrator liveness into a dispatch role's snapshot.
+    """
+    with _HEARTBEAT_WRITE_LOCK:
+        payload = _auto_dispatch_heartbeat_payload(role, task_id, round_num)
+        _HEARTBEAT_SEQUENCES[role] = _HEARTBEAT_SEQUENCES.get(role, 0) + 1
+        payload["seq"] = _HEARTBEAT_SEQUENCES[role]
+        hb = _heartbeat_path(role)
+        hb.parent.mkdir(parents=True, exist_ok=True)
+        temporary = hb.with_name(f".{hb.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(temporary, hb)
+        journal = _resolve_paths().logs / "liveness.jsonl"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        with journal.open("a+", encoding="utf-8") as handle:
+            if os.name != "nt":
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                handle.flush()
+                handle.seek(0)
+                lines = handle.readlines()
+                if len(lines) > 200:
+                    handle.seek(0)
+                    handle.truncate()
+                    handle.writelines(lines[-100:])
+                    handle.flush()
+            finally:
+                if os.name != "nt":
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        _feed_event(FEED_HEARTBEAT, data=payload)
 
 
 def _run_auto_dispatch_heartbeat_writer(
@@ -2193,29 +2260,16 @@ def _run_auto_dispatch_heartbeat_writer(
     task_id: str | None,
     round_num: int | None,
 ) -> None:
-    hb = _heartbeat_path(role)
-    hb.parent.mkdir(parents=True, exist_ok=True)
     sleep_sec = max(1.0, float(interval_sec))
     while not stop_event.is_set():
-        payload = _auto_dispatch_heartbeat_payload(
-            role=role,
-            task_id=task_id,
-            round_num=round_num,
-        )
-        hb.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        _feed_event(
-            FEED_HEARTBEAT,
-            data=_feed_data(
-                task_id=task_id,
-                round_num=round_num,
-                role=role,
-                source="auto_dispatch",
-                timestamp=payload["timestamp"],
-            ),
-        )
+        if role == "orchestrator" and not _HEARTBEAT_IDENTITY_READY.wait(timeout=0.1):
+            continue
+        if stop_event.is_set():
+            break
+        try:
+            _write_heartbeat(role, task_id, round_num)
+        except OSError as exc:
+            _log(f"Heartbeat write failed for {role}: {exc}")
         stop_event.wait(sleep_sec)
 
 
@@ -2237,7 +2291,7 @@ def _start_auto_dispatch_heartbeat(
     round_num: int | None,
 ) -> None:
     _stop_auto_dispatch_heartbeat(role)
-    interval_sec = max(1.0, float(heartbeat_ttl_sec) / 2.0)
+    interval_sec = float(DEFAULT_HEARTBEAT_INTERVAL_SEC)
     stop_event = threading.Event()
     thread = threading.Thread(
         target=_run_auto_dispatch_heartbeat_writer,
@@ -16573,6 +16627,7 @@ def _run_multi_round_via_subprocess(
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(config.cwd or ROOT),
+                    env={**os.environ, "_LOOP_HEARTBEAT_OWNER": str(os.getpid())},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -16868,6 +16923,7 @@ def cmd_run(
         _validate_run_config(config)
         lock: _LoopLock | None = None
         repo_lock: _LoopLock | None = None
+        owns_heartbeat = False
         try:
             # Lock order is fixed repo-level → loop-dir to prevent ABBA deadlock.
             # Single-round subprocesses are spawned by the parent loop which already
@@ -16928,6 +16984,12 @@ def cmd_run(
                 if round_num is None or round_num < 1:
                     print("Error: --single-round requires --round N (N >= 1)", file=sys.stderr)
                     raise ValidationError("--single-round requires --round N (N >= 1)")
+                if config.require_heartbeat and os.environ.get("_LOOP_HEARTBEAT_OWNER") != str(os.getppid()):
+                    _start_auto_dispatch_heartbeat(
+                        "orchestrator", heartbeat_ttl_sec=config.heartbeat_ttl,
+                        task_id=None, round_num=None,
+                    )
+                    owns_heartbeat = True
                 _run_single_round(
                     config=config,
                     round_num=round_num,
@@ -16955,6 +17017,12 @@ def cmd_run(
             # self-limit (fast path) without any new CLI surface.
             _arm_session_budget_deadline(config, paths=resolved_paths)
 
+            if config.require_heartbeat:
+                _start_auto_dispatch_heartbeat(
+                    "orchestrator", heartbeat_ttl_sec=config.heartbeat_ttl,
+                    task_id=None, round_num=None,
+                )
+                owns_heartbeat = True
             _main_loop(
                 config=config,
                 worktree_checked=True,
@@ -16962,6 +17030,8 @@ def cmd_run(
                 paths=resolved_paths,
             )
         finally:
+            if owns_heartbeat:
+                _stop_auto_dispatch_heartbeat("orchestrator")
             if lock is not None:
                 lock.release()
             if repo_lock is not None:
@@ -17875,7 +17945,8 @@ def main() -> None:
     run_p.add_argument("--max-rounds", type=int, default=None, help="Maximum review rounds (default: 3)")
     run_p.add_argument("--timeout", type=int, default=None, help="Per-phase timeout in seconds (0=unlimited)")
     run_p.add_argument(
-        "--require-heartbeat", action="store_true", help="Require fresh worker/reviewer heartbeat while waiting"
+        "--require-heartbeat", action=argparse.BooleanOptionalAction, default=None,
+        help="Require fresh worker/reviewer heartbeat while waiting (default: disabled)"
     )
     run_p.add_argument("--heartbeat-ttl", type=int, default=None, help="Heartbeat freshness threshold in seconds")
     run_p.add_argument(
@@ -18111,7 +18182,9 @@ def main() -> None:
                     minimum=1,
                 ),
                 timeout=_coerce_int_config(_cfg_val(args.timeout, "timeout", 0), field_name="timeout", minimum=0),
-                require_heartbeat=args.require_heartbeat,
+                require_heartbeat=_coerce_bool_config(
+                    _cfg_val(args.require_heartbeat, "require_heartbeat", False), field_name="require_heartbeat"
+                ),
                 heartbeat_ttl=_coerce_int_config(
                     _cfg_val(args.heartbeat_ttl, "heartbeat_ttl", DEFAULT_HEARTBEAT_TTL_SEC),
                     field_name="heartbeat_ttl",
