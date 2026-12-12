@@ -210,7 +210,9 @@ PM 元数据（tags/status/assignee/notes/workspace/dependencies）与 task_card
 worker 只认卡给的 workspace，不会去核对「按仓库规则这个文件该落哪」。指错了它照样写、照样可能不提交，worktree 一清产物就没了。
 
 - **实证（T-5377，2026-12-12）**：卡里 `workspace_path` = `~/opt/copilot-agents`，而产出物是 `instructions/*.instructions.md` 与 `skills/*/SKILL.md`——按 DSH 侧规则 11，这类 instruction 只许落 `~/opt/dsh-content`。worker 在错的仓写成未提交状态（`?? external-review-material.instructions.md` + 2 个 `M`），上游按正确仓搬运后才落地（`dsh-content` `b40a273`），copilot-agents 侧残留已回退。
-- 同一次事故还有第二层：该卡 `output_format` = `doc`，而 `_COMMIT_DISCIPLINE_FORMATS = {"code","script","other"}`（`bridge.py:727`）**不含 `doc`**，所以「提交是硬要求」那段没注入；worker 于是没提交，又被「no code changes after immutable ref」（`_core.py:17462`，只看 `head_sha == base_sha`）判 `rc=3`——**文件真改了、内容真在盘上、只是没 commit**。
+- 同一次事故还有第二层：该卡 `output_format` = `doc`，而 `_COMMIT_DISCIPLINE_FORMATS = {"code","script","other"}`（`bridge.py:727`）**不含 `doc`**，所以「提交是硬要求」那段没注入；worker 于是没提交，又被「no code changes after immutable ref」（`_core.py:17462`）判 `rc=3`——**文件真改了、内容真在盘上、只是没 commit**。
+
+  准确口径（2026-12-12 复核，修正「只看 sha」的简化说法）：该门只在 `head_sha == base_sha` 时才走，通过条件是**三档证据任一存在**——`external`（仓外产物）/ `tests`（无代码改动但有测试证据）/ `historical`（历史上已有 no-change 证据）。三档**故意都不覆盖「仓内文件改了但未提交」**：`_resolve_external_output_evidence`（`_core.py:17391`）明写 "In-repo entries are ignored here — they are already accounted for through"（即假定仓内改动由 sha diff 记账）。**所以 worker 只要不 commit，仓内改动就落进三档的共同盲区，`worker_noop_as_error=True` 时一律 `rc=3`。**
 - **判据**：派前自问「这条卡的产出物，按仓库规则该落在哪个仓？卡里的 `workspace_path` 是同一个吗？」两个答案不一致 → 改卡，不改 worker。`doc` 格式卡另需在 `out_of_scope` 或 `constraints` 里**显式写明**「允许且要求 commit 到本仓」，不要指望提示里默认带。
 
 ### pytest 期望串的验收口径（2026-12-08，T-6422）
@@ -451,7 +453,7 @@ PM 管业务状态，ATR 管执行循环与质量证据，DSH 不复制 ATR 调�
 
 | 状态 | 缺陷/边界 | 证据与当前处置 |
 |---|---|---|
-| 未修复，待裁决（2026-12-12） | `doc` 格式卡不注入「提交是硬要求」，而 no-change 门不看格式只看 `head_sha == base_sha` | T-5377 实证：worker 写了 3 个文件、内容真在盘上，只因未 commit 被判 `rc=3`。`_COMMIT_DISCIPLINE_FORMATS`（`bridge.py:727`）不含 `doc`；门在 `_core.py:17462`。修法是把 `"doc"` 加进该集合，但 doc 路线被 #2622/#4438 冻结，须先裁决 |
+| 未修复，待裁决（2026-12-12） | `doc` 格式卡不注入「提交是硬要求」，而 no-change 门的三档证据都不认「仓内改了但未提交」 | T-5377 实证：worker 写了 3 个文件、内容真在盘上，只因未 commit 被判 `rc=3`。`_COMMIT_DISCIPLINE_FORMATS`（`bridge.py:727`）不含 `doc`；门在 `_core.py:17462`。修法是把 `"doc"` 加进该集合，但 doc 路线被 #2622/#4438 冻结，须先裁决 |
 已记入撰写规范（2026-12-12） | 负向 AC 写成 `grep -c … && grep -c …`，通过时必然非零退出 | T-5132 实证：4 条 AC 全做到并提交 `f7e2c7ab`，验收命令因第二个 `grep -c` 命中 0（退出 1）整体 `exit=2` 被判失败。正解见 §verification「两个必然失败的 verification 写法」① |
 已记入撰写规范（2026-12-12） | 卡的 `workspace_path` 与产出物该落的仓不一致 | T-5377 实证：instruction 类产物被写到 `~/opt/copilot-agents`（应为 `~/opt/dsh-content`），worker 未提交，产物靠上游搬运才没丢。判据见同节 ② |
 | 已修复，主调用路径 | 建卡器缺仓库视野导致路径臆造 | V:573–596<!-- anchor: {"text": "2. **新证据（正/负）**：**正**——`_repo_file_listing` 已实现并实测生效：T-4479 的 in_scope 由「3/7 幻觉路径（`src/agent_task_runner/loop_kit/*`）」变为 **0 条不存在**，T-5347/T-5356 的 `AC 越界` 与 `validate.py` 幻觉命令同时消失；7 条新测试通过、语义变异 **4/4 KILLED**、定向回归 773 passed。**负**：中途发现我的端到端测试曾**假通过**（notes 里本就含目标路径），已改成 notes 不含路径并重新用变异杀死；全量 11 failed 需确认全是既有。", "offset": 0, "width": 23} --> 的 bad9ae7。dispatcher 传 repo_root，卡作者仍先查路径 |
