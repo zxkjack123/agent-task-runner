@@ -57,6 +57,41 @@ G1 是本文唯一**只返回 `False` 而不产出拒因文本**的门。其余�
 - **修法**：在 tags 里**同时**保留 `auto`（`auto_task` 留着当检索用，不冲突）。**不要**把 `auto_task` 加进 `_AUTO_SIGNAL_TAGS`：渠道同步卡（email/wechat）若被人手工补过 `auto_task`，一放宽就会开始自动派发。
 - **真实反例（2026-12-08 实测，T-6135）**：原 tags 含 `auto_task` 不含 `auto`，G1 静默 `False`；补 `auto` 后同一 tick 内由 dispatcher 自身入队（`id=287`，12:06:24），人为插入 0 行。这说明 G1 本身工作正常，缺陷在**卡的标签写法**与**拒因不可见**两处，不在门的判据。
 
+### 入队触发时机：打 `auto` 标签 = 当场排队（2026-12-12 实测补）
+
+本节回答 G1 之后那个没人写过的问题：**卡是被谁、在什么时候塞进 `auto_task_queue` 的**。此前本文只有「入队资格」（G1）与「task_id 单飞」（G12），没有「入队触发」，于是"做派发前的准备"很容易顺手把生产派发启动掉——2026-12-12 就发生过一次。
+
+**两条入队路径，互补而非竞争**：
+
+| | 写路径即时入队 | dispatcher 回扫 |
+|---|---|---|
+| 权威实现 | P:`5976–6012`（`pm_task_update` handler） | D:1232<!-- anchor: {"text": "def _scan_and_enqueue_auto_tasks(conn: sqlite3.Connection) -> int:", "offset": 0, "width": 0} -->（`_scan_and_enqueue_auto_tasks`，每 tick） |
+| 覆盖场景 | 「旧卡后加 `auto` 标签」 | 「早就有 `auto` 却没入队」（历史遗留、批量补写） |
+| 时机 | **同步**，不写库完成就排队，不等定时器 | 每 5 分钟（`auto-dispatcher.timer`） |
+| 去重 | `enqueue_task` 的 task_id 单飞（B:4955–4977<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 22} -->） | 同一把锁 + SQL 排除活跃行 |
+
+**写路径的触发条件只有一个**（P:`5976–5995`）：
+
+```python
+if "tags" in updates:
+    new_tags = _parse_tags(updates["tags"])
+    final_status = updates.get("status", old_status)
+    if "auto" in new_tags and "auto" not in old_tags and final_status in ("todo", "doing"):
+```
+
+**不触发入队的四种情形**（同一条判据的三个分支 + 另一条路径）：
+
+1. 只改 `notes` / `title` / `due` / `priority` / `progress` / `workspace` / `status` → 不入队（`tags` 不在 `updates` 里）。
+2. `auto` 已在 tags 里、再改别的 → 不入队（要求 `"auto" not in old_tags`，即本次调用让它从无到有）。
+3. 同一次调用既加 `auto` 又把 status 改成 `done`/`blocked`/`review` → 不入队（`final_status in ("todo","doing")`）。
+4. 把 `auto` 摘掉 → 不入队。
+
+**创建路径更宽**：P:`5517–5521` 只判 `"auto" in tags`，**不看 status**。所以「建卡时就带 `auto`」与「建好后再补 `auto`」闸门不同，不得互换。
+
+**风险面：改 `notes` 会让已收口的卡被重新派发。** `_should_reenqueue`（D:1204<!-- anchor: {"text": "def _should_reenqueue(conn: sqlite3.Connection, task_id: int) -> bool:", "offset": 0, "width": 0} -->）比的是输入指纹，而 `_FINGERPRINT_FIELDS`（D:1172–1182<!-- anchor: {"text": "_FINGERPRINT_FIELDS = (", "offset": 0, "width": 10} -->）含 `title`/`notes`/`assignee`/`tags`/`due_local`/`project_id`/`workspace`/`scheduled_local`/`priority`。判据：**一条跑过且已 `failed`/`done`（队列无活跃行）的 `auto` 卡，只要有人改一个字的 notes、改 priority、改 due，下一个 tick 就会重新派发一次。** 补 notes 前先自问「这张卡是不是已经跑过了」。
+
+**一条纪律**：`auto` 不是元数据标签，是扳机。派发准备阶段只补字段、确认要不要跑之后再打标签；不确定就先不打。2026-12-12 实测：一次「只补缺的字段」的批量写里，4 次 tags 写各触发一条即时入队（日志形如 `Auto-task T-5763 enqueued via update (315)`，`logs/mcp_server.log:18159`），10:05 的 tick 随即真派出了一张，而其中一张的卡真实卡点是「交付物已提交、等用户 push/PR 裁决」——跑只会拿到假 PASS。
+
 ### 每道门治的是什么病
 
 - **G1**：隔离无授权信号、渠道同步、他人承担与信息不足任务。尚无已核实的具体拒绝卡，不能借 T-5503 充数（B:4901–4921<!-- anchor: {"id": "def:should_enqueue_task", "offset": 0, "width": 20} -->）。
@@ -161,6 +196,22 @@ PM 元数据（tags/status/assignee/notes/workspace/dependencies）与 task_card
   - 判定优先级：空 → `>=N` → `re:` → 字面串。`exit != 0` 时一律失败，与 `expected_output` 无关（下界不能救回失败的命令）。
 - `py_compile` 在 B:291<!-- anchor: {"text": "- 正例：`\".venv/bin/python -m pytest tests/test_check_x.py -q\"`（in_scope 含 tests/test_check_x.py）、`\"python3 scripts/check_x.py --check\"`（in_scope 含 scripts/check_x.py）、`\".venv/bin/python -m py_compile src/foo/bar.py\"`（in_scope 含该文件）。", "offset": 0, "width": 0} --> 被列为 verification 示例，但 B:282<!-- anchor: {"text": "- **给出可执行的核验手段**。in_scope 含代码改动时，verification 或 constraints 必须给出一个能真正区分「做完」与「没做」的命令。**只有符号存在性的命令不算核验**：`grep -c \"<符号>\" >= N`、`python3 -m json.tool <文件>`、`test -f <路径>`、`py_compile` 这类只能证明「文件在/语法对」，不能证明「行为对」，一律视为无核验手段。", "offset": 0, "width": 0} --> 明确不算行为核验。它不得独立满足代码任务的验收充分性。
 - `null` 合法不等于可派：有代码改动且无 tests/禁令/合格 constraints 核验仍会被 G7 拒绝。
+
+#### 两个必然失败的 verification 写法（2026-12-12 首次真实端到端实跑实测）
+
+**① 负向 AC 写成 `grep -c` 串联，通过时必然非零退出。**
+`grep -c "<anchor>" <path>` 在**命中 0 次**时退出码是 **1**，而「该串命中 0 次」恰恰是负向 AC 的通过条件。写成 `grep -c A f && grep -c B g` 时，只要 B 是负向 AC，命令在**判据成立的时刻**退出 1，而下游是 `exit != 0` 一律失败、`expected_output` 救不回来。
+
+- **实证（T-5132，2026-12-12）**：`verification.command` = `grep -c "D-1\|D-2" instructions/docx-workflow.instructions.md && grep -c "pandoc / formatforge / quarto" .opencode/agent/format-engineer.md`。worker 4 条 AC 全做到并提交（`f7e2c7ab`，3 files +14/−5），实测 `grep -c "D-1|D-2"` = 7（退出 0）、`grep -c "pandoc / formatforge / quarto"` = 0（退出 **1**）→ 整条命令 `exit=2`，任务被记为 `partial_success`。**判据成立 → 判定失败**。
+- **正解**（三选一，都幂等且无副作用）：`! grep -q "<anchor>" <path>`；`test "$(grep -c "<anchor>" <path>)" = 0`；把负向判定写成 `python3 scripts/check_<x>.py --check` 这类自带退出码语义的检查器。
+- **判据**：`verification.command` 里出现 `grep -c` 且该串是**禁止残留**类锚（AC 写 `== 0`）→ 判缺陷卡，退回重写。
+
+**② 卡的 `workspace_path` 与产出物该落的仓不一致。**
+worker 只认卡给的 workspace，不会去核对「按仓库规则这个文件该落哪」。指错了它照样写、照样可能不提交，worktree 一清产物就没了。
+
+- **实证（T-5377，2026-12-12）**：卡里 `workspace_path` = `~/opt/copilot-agents`，而产出物是 `instructions/*.instructions.md` 与 `skills/*/SKILL.md`——按 DSH 侧规则 11，这类 instruction 只许落 `~/opt/dsh-content`。worker 在错的仓写成未提交状态（`?? external-review-material.instructions.md` + 2 个 `M`），上游按正确仓搬运后才落地（`dsh-content` `b40a273`），copilot-agents 侧残留已回退。
+- 同一次事故还有第二层：该卡 `output_format` = `doc`，而 `_COMMIT_DISCIPLINE_FORMATS = {"code","script","other"}`（`bridge.py:727`）**不含 `doc`**，所以「提交是硬要求」那段没注入；worker 于是没提交，又被「no code changes after immutable ref」（`_core.py:17462`，只看 `head_sha == base_sha`）判 `rc=3`——**文件真改了、内容真在盘上、只是没 commit**。
+- **判据**：派前自问「这条卡的产出物，按仓库规则该落在哪个仓？卡里的 `workspace_path` 是同一个吗？」两个答案不一致 → 改卡，不改 worker。`doc` 格式卡另需在 `out_of_scope` 或 `constraints` 里**显式写明**「允许且要求 commit 到本仓」，不要指望提示里默认带。
 
 ### pytest 期望串的验收口径（2026-12-08，T-6422）
 
@@ -400,6 +451,9 @@ PM 管业务状态，ATR 管执行循环与质量证据，DSH 不复制 ATR 调�
 
 | 状态 | 缺陷/边界 | 证据与当前处置 |
 |---|---|---|
+| 未修复，待裁决（2026-12-12） | `doc` 格式卡不注入「提交是硬要求」，而 no-change 门不看格式只看 `head_sha == base_sha` | T-5377 实证：worker 写了 3 个文件、内容真在盘上，只因未 commit 被判 `rc=3`。`_COMMIT_DISCIPLINE_FORMATS`（`bridge.py:727`）不含 `doc`；门在 `_core.py:17462`。修法是把 `"doc"` 加进该集合，但 doc 路线被 #2622/#4438 冻结，须先裁决 |
+已记入撰写规范（2026-12-12） | 负向 AC 写成 `grep -c … && grep -c …`，通过时必然非零退出 | T-5132 实证：4 条 AC 全做到并提交 `f7e2c7ab`，验收命令因第二个 `grep -c` 命中 0（退出 1）整体 `exit=2` 被判失败。正解见 §verification「两个必然失败的 verification 写法」① |
+已记入撰写规范（2026-12-12） | 卡的 `workspace_path` 与产出物该落的仓不一致 | T-5377 实证：instruction 类产物被写到 `~/opt/copilot-agents`（应为 `~/opt/dsh-content`），worker 未提交，产物靠上游搬运才没丢。判据见同节 ② |
 | 已修复，主调用路径 | 建卡器缺仓库视野导致路径臆造 | V:573–596<!-- anchor: {"text": "2. **新证据（正/负）**：**正**——`_repo_file_listing` 已实现并实测生效：T-4479 的 in_scope 由「3/7 幻觉路径（`src/agent_task_runner/loop_kit/*`）」变为 **0 条不存在**，T-5347/T-5356 的 `AC 越界` 与 `validate.py` 幻觉命令同时消失；7 条新测试通过、语义变异 **4/4 KILLED**、定向回归 773 passed。**负**：中途发现我的端到端测试曾**假通过**（notes 里本就含目标路径），已改成 notes 不含路径并重新用变异杀死；全量 11 failed 需确认全是既有。", "offset": 0, "width": 23} --> 的 bad9ae7。dispatcher 传 repo_root，卡作者仍先查路径 |
 | 未修复，另一入口 | PM 写工具调用 build_task_card 不传 repo_root | W:2766<!-- anchor: {"text": "                    \"assignee\": row[1] or \"\",", "offset": 0, "width": 0} -->。不能把主路径修复外推为所有入口已修 |
 | 已修复，范围有限 | 外部任务显式标记的提交误算本卡越界 | V:630–637<!-- anchor: {"text": "### 2026-12-02 21:15 缺陷 3（并发误归因）已修（commit `1938611`，PM T-6170）", "offset": 0, "width": 7} --> 的1938611。仅覆盖明确标其他任务的提交 |
@@ -412,6 +466,7 @@ PM 管业务状态，ATR 管执行循环与质量证据，DSH 不复制 ATR 调�
 | 未统一 | output_format 描述含 script，但 schema 六值不含 | B:258–265<!-- anchor: {"text": "请确定 output_format（从以下选择，不要自己编造）：", "offset": 0, "width": 7} -->、305<!-- anchor: {"text": "  \"output_files\": [\"<预期产出的文件路径>\"],", "offset": -1, "width": 0} -->。模板采用六值，不否认兼容分支 |
 | 未统一 | py_compile 可填命令却不算行为核验 | B:282<!-- anchor: {"text": "- **给出可执行的核验手段**。in_scope 含代码改动时，verification 或 constraints 必须给出一个能真正区分「做完」与「没做」的命令。**只有符号存在性的命令不算核验**：`grep -c \"<符号>\" >= N`、`python3 -m json.tool <文件>`、`test -f <路径>`、`py_compile` 这类只能证明「文件在/语法对」，不能证明「行为对」，一律视为无核验手段。", "offset": 0, "width": 0} -->、291<!-- anchor: {"text": "- 正例：`\".venv/bin/python -m pytest tests/test_check_x.py -q\"`（in_scope 含 tests/test_check_x.py）、`\"python3 scripts/check_x.py --check\"`（in_scope 含 scripts/check_x.py）、`\".venv/bin/python -m py_compile src/foo/bar.py\"`（in_scope 含该文件）。", "offset": 0, "width": 0} -->。补行为判据，不以编译通过收口 |
 | 未覆盖 | AC 路径正则不是完整路径解析器，scope glob 覆盖有宽松回退 | D:619–717<!-- anchor: {"id": "assign:_SCOPE_GLOB_RE", "offset": 1, "width": 98} -->。无拒因不是完整范围证明 |
+| **已确认缺陷，两条独立**（2026-12-12 实测） | **中文文件名必然被判 scope 越界**：① `_changed_paths_since`（K:11443）调 `git diff --name-only` 未关 `core.quotepath`，非 ASCII 路径返回成 `"…\346\212\245…"` 转义串；② `_looks_path_shaped`（K:11478）末端 `not any(CJK)` 把中文 in_scope 条目当散文跳过。两条各自都足以让卡判越界 | 真实事故：T-4542（queue id=317，2026-12-12 10:05）。worker 只改了 `.github/plans/4542-报告外发内容分层与质量门禁改进清单-2026-12-03.md`——**该路径逐字在卡的 in_scope 里**，8 条 AC 全 passed、commit 干净（1 file changed, 242 insertions）——仍 `rc=10` 判越界，整轮 `single_round_failed`。用 ATR 自身函数复现：`_card_scope_violations(card, [转义串])` 返回越界；**即使把 git 换成真 UTF-8 路径，中文 in_scope 条目仍匹配不上**（B 缺陷独立成立）。推论：`in_scope` 里写中文文件名 = 该卡必然失败；处**未修**，修复中 |
 | 未验证 | 归档保留期、历史目录完整率及恢复能力 | 历史统计缺原清单。B:2367–2396<!-- anchor: {"text": "# on old output. state.json, task_card.json, events.jsonl and logs/ are", "offset": 0, "width": 29} --> 只证明派发前清理逻辑 |
 | 未标定 | 可派粒度的文件数/分钟数上限 | 第3节 UNVERIFIED。不以单例耗时制定硬门 |
 

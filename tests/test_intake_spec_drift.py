@@ -131,7 +131,7 @@ def test_layered_exit_summary(tmp_path, capsys, structural, strict, expected):
 
 @_requires_real_fixtures
 @pytest.mark.parametrize("gate,old,wrong", [
-    ("G1", "B:4911–4922", "B:4892–4903"),
+    ("G1", "B:4981–4992", "B:4962–4973"),
     ("G3", "D:488–525", "D:487–524"),
     ("G7", "D:356–404", "D:355–403"),
     ("G8", "D:560–568", "D:559–567"),
