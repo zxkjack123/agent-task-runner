@@ -9692,7 +9692,11 @@ def _worktree_dirty_split(worktree: Path, whitelist: list[str]) -> tuple[list[st
     wl = sorted({_normalize_declared_path(w) for w in whitelist if w and w.strip()})
     in_scope: list[str] = []
     out_tracked: list[str] = []
-    status = _git_at(worktree, "status", "--porcelain")
+    # `-c core.quotepath=false`: same escaping defect as `_changed_paths_since`
+    # (T-4542, 2026-12-12). An escaped non-ASCII name cannot overlap the whitelist,
+    # so a whitelisted Chinese file lands in `out_tracked`, and that non-empty
+    # "out-of-scope tracked dirt" blocks the outer-commit fallback outright.
+    status = _git_at(worktree, "-c", "core.quotepath=false", "status", "--porcelain")
     for raw in status.splitlines():
         if len(raw) < 3:
             continue
@@ -11427,7 +11431,23 @@ def _foreign_commit_paths(
             continue
         try:
             show = subprocess.run(
-                ["git", "-C", str(root), "show", "--name-only", "--no-renames", "--format=", sha.strip()],
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    # Same escaping rule as `_changed_paths_since`: this set is
+                    # subtracted from that one in `_own_round_paths`, so a non-ASCII
+                    # path must be spelled identically on both sides — otherwise the
+                    # foreign path stays in the round's own paths *and* the round's
+                    # real path looks foreign (T-4542, 2026-12-12).
+                    "-c",
+                    "core.quotepath=false",
+                    "show",
+                    "--name-only",
+                    "--no-renames",
+                    "--format=",
+                    sha.strip(),
+                ],
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -11451,6 +11471,13 @@ def _changed_paths_since(
     Renames are reported as both sides so a move cannot smuggle an out-of-scope
     file past the gate. Any git failure is treated as "no evidence": the caller
     then falls back to the reviewer rather than silently passing.
+
+    ``-c core.quotepath=false`` is load-bearing for non-ASCII names (T-4542
+    2026-12-12): git's default quotes any path outside ASCII as
+    ``"plans/4542-\\346\\212\\245..."`` — literal quotes plus octal escapes — which
+    can never equal the card's ``in_scope`` entry, so a worker that edited exactly
+    the file it was told to edit was failed as out-of-scope (rc=10). ``-c`` must sit
+    before the subcommand or git reads it as a pathspec.
     """
     if not base_sha or not head_sha or base_sha == head_sha:
         return []
@@ -11460,6 +11487,8 @@ def _changed_paths_since(
             "git",
             "-C",
             str(root),
+            "-c",
+            "core.quotepath=false",
             "diff",
             "--name-only",
             "--no-renames",
@@ -11475,17 +11504,33 @@ def _changed_paths_since(
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
+_PATH_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+
+
 def _looks_path_shaped(value: str) -> bool:
     """Whether an ``in_scope`` entry can be used as a path pattern.
 
     Cards legitimately carry prose in ``in_scope`` ("除 NOTES.md 之外的任何文件").
     Treating prose as a pattern would either match everything or nothing, so it is
     skipped instead of guessed at.
+
+    T-4542 (2026-12-12): the discriminator used to be "contains CJK → prose", which
+    threw away *legitimate Chinese filenames*: a card declaring
+    ``.github/plans/4542-报告…清单-2026-12-03.md`` lost that entry — it was neither
+    matched nor counted by ``_card_scope_violations``' early return — and the round
+    was failed for editing exactly that file. Skip on **shape**, not on script:
+    prose has whitespace, or has neither a separator nor an extension, so
+    ``报告.md`` / ``docs/中文/报告.md`` are paths and ``说明：只改这一个文件`` is not.
+
+    Widening this only widens "may be used as a pattern": ``_scope_path_matches``
+    still has to match a real diff path, so a newly accepted CJK string that names
+    nothing matches nothing (no wildcard behaviour — pinned by
+    ``test_cjk_patterns_do_not_behave_like_wildcards``).
     """
     text = value.strip().strip("`")
     if not text or any(ch.isspace() for ch in text):
         return False
-    return any(ch.isascii() for ch in text) and not any("\u4e00" <= ch <= "\u9fff" for ch in text)
+    return "/" in text or _PATH_EXT_RE.search(text) is not None
 
 
 def _scope_path_matches(path: str, patterns: list[str]) -> bool:

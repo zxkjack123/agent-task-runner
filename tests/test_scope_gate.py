@@ -437,3 +437,155 @@ def test_js_and_rust_lockfiles_follow_their_manifests() -> None:
     assert orchestrator._card_scope_violations({"in_scope": ["package.json"]}, ["package-lock.json"]) == []
     assert orchestrator._card_scope_violations({"in_scope": ["Cargo.toml"]}, ["Cargo.lock"]) == []
     assert orchestrator._card_scope_violations({"in_scope": ["go.mod"]}, ["go.sum"]) == []
+
+
+# ── 中文文件名（T-4542 事故复发面，2026-12-12）────────────────────────────
+# 事故原样：worker 只改了逐字在卡 in_scope 里的
+# `.github/plans/4542-报告外发内容分层与质量门禁改进清单-2026-12-03.md`，8 条 AC
+# 全 passed、commit 干净（1 file changed, 242 insertions），scope 门仍判越界 →
+# rc=10 → 整轮 single_round_failed。两条独立缺陷叠加：
+#   A. `git diff --name-only` 默认 core.quotepath=true，非 ASCII 路径输出成
+#      `"plans/4542-\346\212\245..."`（带引号 + 八进制），永远匹配不上真名；
+#   B. `_looks_path_shaped` 的「含 CJK 即拒绝」把合法中文文件名当散文跳过，
+#      于是它既不参与匹配、也不算「卡声明了 scope」，早退判据同样失灵。
+# 只修 A 或只修 B 都仍然越界，所以下面每个用例都必须**同时**依赖两条修复。
+
+# 真实中文文件名，取自事故卡（逐字），不 mock git：quotepath 只有真仓能测出来。
+_CJK_NAME = "4542-报告外发内容分层与质量门禁改进清单-2026-12-03.md"
+_CJK_DIR_PATH = f".github/plans/{_CJK_NAME}"
+
+
+def _make_cjk_repo(tmp_path: Path) -> Path:
+    """A real repo whose tracked files have non-ASCII names (A 的复现面)."""
+    repo = tmp_path / "repo"
+    (repo / ".github" / "plans").mkdir(parents=True)
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    (repo / _CJK_DIR_PATH).write_text("# 清单\n", encoding="utf-8")
+    (repo / "ascii.md").write_text("ascii\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    return repo
+
+
+def test_changed_paths_returns_real_utf8_names(tmp_path: Path) -> None:
+    """A：git 的 quotepath 转义必须关掉，返回真名而不是八进制串。
+
+    断言的是**逐字**的中文路径。若 `-c core.quotepath=false` 丢了，拿到的是
+    `'"…\\346\\212\\245…"'`，这里立刻红（真仓真 diff，不 mock）。
+    """
+    repo = _make_cjk_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    (repo / _CJK_DIR_PATH).write_text("# 清单\n\n改一行\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "work")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+
+    paths = orchestrator._changed_paths_since(base, head, repo_root=repo)
+    assert paths == [_CJK_DIR_PATH], f"git 返回的不是真 UTF-8 路径: {paths!r}"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "报告.md",
+        "docs/中文/报告.md",
+        _CJK_DIR_PATH,
+        "docs/",  # 目录声明仍被接受
+        "src/**/*.py",  # glob 仍被接受
+    ],
+)
+def test_looks_path_shaped_accepts_cjk_paths(entry: str) -> None:
+    """B：纯中文文件名与含中文的路径都是路径，不能被当散文跳过。"""
+    assert orchestrator._looks_path_shaped(entry) is True
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "除 NOTES.md 之外的任何文件",  # 含空白 = 散文
+        "说明：只改这一个文件",  # 无空白，但无 "/" 也无扩展名结尾
+        "",  # 空串
+        "   ",  # 纯空白
+        "a b.md",  # 含空白
+        "报告",  # 无分隔符、无扩展名
+    ],
+)
+def test_looks_path_shaped_rejects_prose(entry: str) -> None:
+    """散文仍被拒（放宽只放到「无空白且像路径」为止）。"""
+    assert orchestrator._looks_path_shaped(entry) is False
+
+
+def test_cjk_in_scope_entry_matches_the_same_cjk_path() -> None:
+    """B 的直接后果：卡 in_scope 与真实改动逐字相同 → 零越界。"""
+    assert orchestrator._card_scope_violations({"in_scope": [_CJK_DIR_PATH]}, [_CJK_DIR_PATH]) == []
+
+
+def test_cjk_in_scope_appears_in_the_advertised_whitelist() -> None:
+    """B 的第二后果：worker 被**告知**的 allowed_files 里也必须出现这条中文路径。"""
+    allowed = orchestrator._allowed_files_from_in_scope(["instructions/", _CJK_DIR_PATH])
+    assert allowed == ["instructions/", _CJK_DIR_PATH]
+
+
+def test_round_with_cjk_file_in_scope_is_clean_end_to_end(tmp_path: Path) -> None:
+    """A+B 的联合用例：真 git diff → 真 scope 门，两条都修好才 `[]`。
+
+    这是事故的最小复现：单独修 A（关闭 quotepath）仍会因 B 越界，单独修 B 仍会
+    因 A 拿到转义串而越界。
+    """
+    repo = _make_cjk_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    (repo / _CJK_DIR_PATH).write_text("# 清单\n\n第 242 行\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "work")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+
+    changed = orchestrator._changed_paths_since(base, head, repo_root=repo)
+    card = {"in_scope": ["instructions/", "skills/", _CJK_DIR_PATH]}
+    assert orchestrator._card_scope_violations(card, changed) == []
+
+
+def test_cjk_in_scope_still_rejects_an_ascii_out_of_scope_path() -> None:
+    """镜子断言：上一条能过，不是因为门被改瞎了。"""
+    card = {"in_scope": [_CJK_DIR_PATH]}
+    got = orchestrator._card_scope_violations(card, [_CJK_DIR_PATH, "src/loop_kit/_core.py"])
+    assert [v["path"] for v in got] == ["src/loop_kit/_core.py"]
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["报告.md", "docs/中文/报告.md", "改A/B两个文件", "说明：只改这一个文件.md"],
+)
+def test_cjk_patterns_do_not_behave_like_wildcards(pattern: str) -> None:
+    """放宽「能否当 pattern」不等于放行越界：新被接受的串匹配不到真路径即无害。
+
+    这里用真实仓里的真实路径做反例（含中文目录名 `docs/中文/`），证明
+    `fnmatch` 不会把中文散文串或另一个中文名当通配符。
+    """
+    # 前置条件：这些串**确实**被新判据接受了（否则本用例只在断言前一种行为）。
+    assert orchestrator._looks_path_shaped(pattern) is True, pattern
+    card = {"in_scope": [pattern]}
+    changed = [
+        _CJK_DIR_PATH,
+        "docs/a.md",
+        "docs/中文/报告.mdx",
+        "src/loop_kit/_core.py",
+        "报告.md.bak",
+    ]
+    assert orchestrator._card_scope_violations(card, changed) != []
+
+
+def test_dirty_split_reports_real_utf8_names(tmp_path: Path) -> None:
+    """A 的姊妹面：`status --porcelain` 同样受 quotepath 影响（同族修复）。
+
+    修不好时 in_scope 认不出自己的文件、反而把它记成 out_of_scope tracked，
+    外层提交回退的越界判据就对着一个转义串做前缀比较。
+    """
+    repo = _make_cjk_repo(tmp_path)
+    (repo / _CJK_DIR_PATH).write_text("# 清单\n\n脏\n", encoding="utf-8")
+    (repo / "ascii.md").write_text("脏\n", encoding="utf-8")
+
+    in_scope, out_tracked = orchestrator._worktree_dirty_split(repo, [_CJK_DIR_PATH])
+    assert in_scope == [_CJK_DIR_PATH]
+    assert out_tracked == ["ascii.md"]

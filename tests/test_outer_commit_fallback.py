@@ -52,10 +52,15 @@ def test_serial_whitelist_empty() -> None:
 
 # ── dirty split ─────────────────────────────────────────────────────────
 
+# `status --porcelain` 必须带 `-c core.quotepath=false`（T-4542 中文名越界）；
+# 写死 argv 是刻意的：谁把 `-c` 拿掉，这些 fake 会直接炸。
+_STATUS_ARGV = ["-c", "core.quotepath=false", "status", "--porcelain"]
+
+
 
 def _fake_git_at_status(lines: list[str]) -> Any:
     def fake(cwd: Path, *args: str, timeout: float | None = None) -> str:
-        if list(args) == ["status", "--porcelain"]:
+        if list(args) == _STATUS_ARGV:
             return "\n".join(lines) + "\n"
         raise AssertionError(f"unexpected _git_at call: {args}")
 
@@ -105,7 +110,7 @@ def _install_fallback_git(
 
     def fake_git(cwd: Path, *args: str, timeout: float | None = None) -> str:
         argv = list(args)
-        if argv == ["status", "--porcelain"]:
+        if argv == _STATUS_ARGV:
             return "\n".join(status_lines) + "\n"
         if argv[0] == "add":
             calls["add"].append(argv[1:])
@@ -378,7 +383,7 @@ def test_serial_fallback_env_zero_disabled(
 
     def _fake_git(cwd: Path, *args: str, timeout: float | None = None) -> str:
         git_calls.append(list(args))
-        if list(args) == ["status", "--porcelain"]:
+        if list(args) == _STATUS_ARGV:
             return "?? coupling/fib.py\n"
         raise AssertionError(f"unexpected git call: {args}")
 
@@ -419,7 +424,7 @@ def test_serial_fallback_does_not_acquire_repo_lock(
 
     def _fake_git(cwd: Path, *args: str, timeout: float | None = None) -> str:
         argv = list(args)
-        if argv == ["status", "--porcelain"]:
+        if argv == _STATUS_ARGV:
             return "?? coupling/fib.py\n"
         if argv[0] == "add":
             return ""

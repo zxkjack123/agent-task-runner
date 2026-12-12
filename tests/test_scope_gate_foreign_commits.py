@@ -125,3 +125,22 @@ def test_foreign_paths_helper_returns_only_others(tmp_path):
     head = _commit(repo, "feat: 我 #T-5356", {"pack.yaml": "x"})
     foreign = orchestrator._foreign_commit_paths(base, head, "T-5356", repo_root=repo)
     assert foreign == {"other/a.md"}
+
+
+def test_foreign_paths_are_real_utf8_names(tmp_path):
+    """中文名也要按真名剔除（T-4542 2026-12-12）。
+
+    `git show --name-only` 同样受 `core.quotepath` 影响：不关转义时别人碰过的
+    `plans/…中文.md` 以八进制串形式返回，`_own_round_paths` 拿它做集合减法就减不掉，
+    于是别人的中文文件留进本轮改动，被记成本 worker 越界。
+    """
+    repo = _repo(tmp_path)
+    base = _base(repo)
+    foreign_name = "plans/4542-报告外发内容分层与质量门禁改进清单-2026-12-03.md"
+    _commit(repo, "chore: 别人的清单 #T-9999", {foreign_name: "x"})
+    head = _commit(repo, "feat: 我的活 #T-5356", {"pack.yaml": "x"})
+
+    foreign = orchestrator._foreign_commit_paths(base, head, "T-5356", repo_root=repo)
+    assert foreign == {foreign_name}, f"git show 返回的不是真 UTF-8 路径: {foreign!r}"
+    own = orchestrator._own_round_paths({"task_id": "T-5356"}, base, head, repo_root=repo)
+    assert own == ["pack.yaml"]
