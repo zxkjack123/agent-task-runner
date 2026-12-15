@@ -4888,27 +4888,67 @@ def _emit_reviewer_must_run_alert(
     return payload
 
 
-def _read_pm_state_for_reconcile(repo_root: Path) -> tuple[str | None, int | None, str | None]:
+def _read_pm_state_for_reconcile(
+    repo_root: Path, task_id: str
+) -> tuple[str | None, int | None, str | None, str | None]:
     """Best-effort PM-side view for reconciliation (T-4479 AC3).
 
-    Loop Kit does not write PM; the bridge does. There is no stable API to call
-    from here, so this reads an *operator-provided* snapshot if one exists:
-    ``<repo_root>/.loop/pm_state.json`` (``{"task_id", "status", "progress"}``).
-    Missing/unreadable file -> ``(None, None, None)``, and the reconciler skips
-    the PM leg. This keeps the test surface a fake file instead of a real PM
-    dependency.
+    Prefer the PM SQLite database exposed through ``PM_DB_PATH``.  The database
+    is opened read-only and failures are deliberately fail-open; the final
+    element reports why the PM view was unavailable.  When no usable database
+    path is configured, retain the operator-provided snapshot fallback.
     """
+    db_path = os.environ.get("PM_DB_PATH")
+    numeric_id = task_id.removeprefix("T-")
+    if db_path:
+        try:
+            if Path(db_path).is_file():
+                task_num = int(numeric_id)
+                with sqlite3.connect(
+                    f"file:{db_path}?mode=ro", uri=True, timeout=2.0
+                ) as conn:
+                    row = conn.execute(
+                        "SELECT id, status, progress FROM tasks WHERE id = ?",
+                        (task_num,),
+                    ).fetchone()
+                if row is None:
+                    return None, None, None, f"task {task_num} not found"
+                status = row[1]
+                progress = row[2]
+                if not isinstance(status, str):
+                    return None, None, None, "sqlite: invalid task status type"
+                # A NULL progress is legitimate PM data (6280 live rows: 0 NULL
+                # today, but the column is nullable). Dropping the whole view
+                # over it would also kill the status leg, so degrade narrowly.
+                if progress is not None and not isinstance(progress, int):
+                    progress = None
+                return status, progress, f"T-{row[0]}", None
+            db_reason = "PM_DB_PATH not readable"
+        except Exception as exc:
+            db_reason = f"sqlite: {exc}"
+    else:
+        db_reason = "PM_DB_PATH unset"
+
     snapshot = repo_root / ".loop" / "pm_state.json"
-    data = _read_json_if_exists(snapshot)
+    try:
+        data = _read_json_if_exists(snapshot)
+    except ConfigError as exc:
+        # An oversized snapshot is operator data we cannot read. This helper
+        # feeds post-terminal reconciliation, which must never raise: a broken
+        # snapshot may not mask the terminal outcome of a failed round.
+        return None, None, None, f"{db_reason}; snapshot: {exc}"
     if not isinstance(data, dict):
-        return None, None, None
+        return None, None, None, db_reason
     status = data.get("status")
     progress = data.get("progress")
-    task_id = data.get("task_id")
+    snapshot_task_id = data.get("task_id")
     return (
         str(status) if status is not None else None,
         progress if isinstance(progress, int) else None,
-        str(task_id) if task_id is not None else None,
+        str(snapshot_task_id) if snapshot_task_id is not None else None,
+        # The snapshot answered, but not from the preferred source: carry the
+        # reason so the caller can mark the view *degraded* rather than live.
+        db_reason,
     )
 
 
@@ -4938,7 +4978,9 @@ def _reconcile_terminal_round(
     """
     repo_root = paths.root
     workspace_head = _workspace_head_sha(repo_root)
-    pm_status, pm_progress, pm_task_id = _read_pm_state_for_reconcile(repo_root)
+    pm_status, pm_progress, pm_task_id, pm_unavailable_reason = _read_pm_state_for_reconcile(
+        repo_root, task_id
+    )
     files_changed = work.get("files_changed", []) if isinstance(work, dict) else []
     round_head = head_sha
     if isinstance(work, dict):
@@ -4962,6 +5004,18 @@ def _reconcile_terminal_round(
         data=_feed_data(**result),
         paths=paths,
     )
+    if pm_unavailable_reason is not None:
+        # Two distinguishable shapes: no PM view at all (data came from
+        # nowhere) versus a *degraded* view served by the operator snapshot
+        # because the preferred database was unusable. Collapsing them would
+        # let an operator believe stale snapshot data is live PM data.
+        degraded = pm_status is not None
+        _feed_event(
+            "reconcile_pm_view_degraded" if degraded else "reconcile_pm_view_unavailable",
+            level="warning",
+            data=_feed_data(reason=pm_unavailable_reason),
+            paths=paths,
+        )
     if result.get("mismatched"):
         _feed_event(
             _terminal_reconcile.ALERT_RECONCILE_MISMATCH,
