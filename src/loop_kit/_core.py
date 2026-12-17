@@ -1408,6 +1408,16 @@ def _summary_budget_block(
     return block
 
 
+def _state_scope_workspace_unattributed(state: dict | None) -> list[str]:
+    """Return the worker-unattributed workspace paths recorded on state, if any."""
+    if not isinstance(state, dict):
+        return []
+    raw = state.get("scope_workspace_unattributed")
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw]
+
+
 def _write_round_summary(
     *,
     task_id: str,
@@ -1428,6 +1438,7 @@ def _write_round_summary(
     duration_ms: int = 0,
     knowledge_updates: KnowledgeUpdates | None = None,
     budget: dict[str, object] | None = None,
+    state: dict | None = None,
 ) -> None:
     resolved_paths = _resolve_paths(paths)
     resolved_paths.summary.parent.mkdir(parents=True, exist_ok=True)
@@ -1465,6 +1476,11 @@ def _write_round_summary(
     # provided by the caller (default None keeps the legacy summary contract).
     if budget is not None:
         payload["budget"] = budget
+    # Visibility-only warning: paths that changed in the shared workspace but are
+    # not part of this worker's commit. Never affects outcome/verdict/rollback.
+    unattributed = _state_scope_workspace_unattributed(state)
+    if unattributed:
+        payload["scope_workspace_unattributed"] = unattributed
     resolved_paths.summary.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -13247,6 +13263,7 @@ def _fail_with_state(
             review_blocking=[message],
             exit_code=exit_code,
             paths=resolved_paths,
+            state=state,
         )
     try:
         # Map exit code to appropriate exception type
@@ -16502,6 +16519,9 @@ def _run_single_round(
         "tests_summary": _tests_summary(work.get("tests", [])),
         "review_decision": decision,
     }
+    unattributed = _state_scope_workspace_unattributed(state)
+    if unattributed:
+        round_detail["scope_workspace_unattributed"] = unattributed
     round_details = [
         item
         for item in state.get("round_details", [])
@@ -17022,6 +17042,7 @@ def _run_multi_round_via_subprocess(
         review_origin="review_report" if terminal_review else "",
         review_blocking=cast(list[str], terminal_review.get("blocking_issues", [])),
         paths=resolved_paths,
+        state=state,
     )
     _archive_task_summary(task_id, paths=resolved_paths)
     _copy_outcome_file(config.outcome_file, paths=resolved_paths)
@@ -17609,6 +17630,9 @@ def _single_round_handle_worker_noop(
         "review_decision": "skipped_no_change_evidence" if evidence is not None else "skipped_no_change",
         "round_outcome": "no_change_success" if take_success else "validation_failure",
     }
+    unattributed = _state_scope_workspace_unattributed(state)
+    if unattributed:
+        round_detail["scope_workspace_unattributed"] = unattributed
     if evidence is not None:
         round_detail["no_change_evidence"] = evidence
     round_details = [
@@ -17633,6 +17657,7 @@ def _single_round_handle_worker_noop(
             exit_code=EXIT_VALIDATION_ERROR,
             worker_notes=str(work.get("notes", "")),
             paths=resolved_paths,
+            state=state,
         )
         raise ValidationError(noop_message + " (evidence gating enabled but no historical evidence found)")
 
@@ -17659,6 +17684,7 @@ def _single_round_handle_worker_noop(
         worker_notes=str(work.get("notes", "")),
         knowledge_updates=knowledge_noop,
         paths=resolved_paths,
+        state=state,
     )
     _persist_knowledge_updates(knowledge_noop, paths=resolved_paths)
     _archive_task_summary(task_id, paths=resolved_paths)
@@ -17740,6 +17766,7 @@ def _single_round_handle_review_approved(
         knowledge_updates=knowledge,
         budget=terminal_budget,
         paths=resolved_paths,
+        state=state,
     )
     _archive_task_summary(task_id, paths=resolved_paths)
     _persist_knowledge_updates(knowledge, paths=resolved_paths)

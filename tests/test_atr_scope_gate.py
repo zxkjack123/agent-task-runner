@@ -623,3 +623,52 @@ def test_scope_snapshot_tracks_untracked_metadata_without_reading_content(tmp_pa
     path.write_text("a much longer body", encoding="utf-8")
     second = orchestrator._scope_workspace_snapshot(repo)
     assert first["new-note.txt"] != second["new-note.txt"]
+
+
+def test_scope_workspace_unattributed_visible_in_round_summary(tmp_path, monkeypatch):
+    """The attribution warning must reach the persisted run summary."""
+    repo = _make_repo(Path(tempfile.mkdtemp(dir=tmp_path)))
+    paths = _make_loop(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    stray_name = "unattributed-stray.txt"
+    baseline = orchestrator._scope_workspace_snapshot(repo)
+    (repo / stray_name).write_text("other session change\n", encoding="utf-8")
+    state = {
+        "task_id": "T-X",
+        "run_id": "run-x",
+        "round": 1,
+        "base_sha": base,
+        "head_sha": base,
+        "scope_workspace_baseline": baseline,
+    }
+    failures = _record_failures(monkeypatch)
+    orchestrator._enforce_card_scope(
+        state=state,
+        task_card={"in_scope": ["src/mod.py"]},
+        base_sha=base,
+        head_sha=base,
+        repo_root=repo,
+        paths=paths,
+    )
+    assert failures == []
+    assert state["scope_workspace_unattributed"] == [stray_name]
+
+    orchestrator._write_round_summary(
+        task_id="T-X",
+        run_id="run-x",
+        outcome="approved",
+        round_num=1,
+        base_sha=base,
+        head_sha=base,
+        files_changed=[],
+        review_non_blocking=[],
+        round_details=[{"round": 1, "review_decision": "approve"}],
+        decision="approve",
+        paths=paths,
+        state=state,
+    )
+    summary = json.loads(paths.summary.read_text(encoding="utf-8"))
+    assert summary["scope_workspace_unattributed"] == [stray_name]
+    assert stray_name in json.dumps(summary, ensure_ascii=False)
+    assert summary["outcome"] == "approved"
+    assert summary["decision"] == "approve"
