@@ -11786,6 +11786,9 @@ def _own_round_paths(
     return [p for p in changed if p not in foreign]
 
 
+_SCOPE_SNAPSHOT_UNTRACKED_LIMIT = 5000
+
+
 def _scope_workspace_snapshot(repo_root: Path, paths: LoopPaths | None = None) -> dict[str, str]:
     """Fingerprint dirty paths, including untracked files, before dispatch.
 
@@ -11816,6 +11819,19 @@ def _scope_workspace_snapshot(repo_root: Path, paths: LoopPaths | None = None) -
     tracked_names |= git_paths("diff", "--cached", "--name-only", "--no-renames", "-z")
     untracked_names = git_paths("ls-files", "--others", "--exclude-standard", "-z")
     untracked_only = untracked_names - tracked_names
+    # A 190k-file checkout blew the 5 MB state budget (T-5361: 41 MB state.json
+    # made the next run fail before worker start). Untracked paths are diagnostic
+    # only now; cap them so the snapshot stays bounded on build caches.
+    if len(untracked_only) > _SCOPE_SNAPSHOT_UNTRACKED_LIMIT:
+        _log(
+            "scope workspace snapshot: untracked entries ({}) exceed cap {}; "
+            "omitting untracked paths from the diagnostic snapshot".format(
+                len(untracked_only), _SCOPE_SNAPSHOT_UNTRACKED_LIMIT
+            ),
+            paths=paths,
+        )
+        untracked_names = set()
+        untracked_only = set()
 
     # One index query for the whole snapshot. The previous implementation ran
     # `git ls-files --stage -- <name>` once per dirty path; on a checkout with
