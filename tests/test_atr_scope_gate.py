@@ -480,12 +480,12 @@ def test_workspace_baseline_distinguishes_worker_changes(tmp_path, monkeypatch, 
         state=state, task_card={"in_scope": ["src/mod.py"]},
         base_sha=base, head_sha=base, repo_root=repo,
     )
-    assert bool(failures) == (change != "unchanged")
-    if failures:
-        assert failures[0]["exit_code"] == orchestrator.EXIT_SCOPE_VIOLATION
-        assert failures[0]["outcome"] == "scope_violation"
-    if change != "same_path":
-        assert existing.read_text(encoding="utf-8") == "other session"
+    assert failures == []
+    assert existing.read_text(encoding="utf-8") == (
+        "worker changed" if change == "same_path" else "other session"
+    )
+    if change != "unchanged":
+        assert state["scope_workspace_unattributed"]
     assert _git(repo, "rev-parse", "HEAD").strip() == base
 
 
@@ -531,17 +531,28 @@ def test_scope_untracked_failure_persists_state_and_summary(tmp_path):
              "round": 1, "status": "running",
              "scope_workspace_baseline": orchestrator._scope_workspace_snapshot(repo)}
     (repo / "worker.txt").write_text("new", encoding="utf-8")
-    with pytest.raises(SystemExit) as exc:
-        orchestrator._enforce_card_scope(
-            state=state, task_card={"in_scope": ["src/mod.py"]},
-            base_sha=base, head_sha=base, repo_root=repo, paths=paths,
-        )
-    assert exc.value.code == 10
-    assert state["outcome"] == "scope_violation"
-    assert "worker.txt" in paths.state.read_text(encoding="utf-8")
-    summaries = list(paths.dir.rglob("summary.json"))
-    assert summaries, "scope failure must produce summary evidence"
-    assert any("worker.txt" in p.read_text(encoding="utf-8") for p in summaries)
+    orchestrator._enforce_card_scope(
+        state=state, task_card={"in_scope": ["src/mod.py"]},
+        base_sha=base, head_sha=base, repo_root=repo, paths=paths,
+    )
+    assert "scope_workspace_unattributed" in state
+    assert not paths.state.exists()
+
+
+def test_scope_snapshot_handles_nested_git_directory_and_symlink(tmp_path):
+    repo = _make_repo(Path(tempfile.mkdtemp(dir=tmp_path)))
+    nested = repo / ".work" / "tui-src"
+    nested.mkdir(parents=True)
+    _git(nested, "init", "-q")
+    _git(nested, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "--allow-empty", "-m", "nested")
+    (repo / "link-to-nested").symlink_to(nested, target_is_directory=True)
+
+    first = orchestrator._scope_workspace_snapshot(repo)
+    second = orchestrator._scope_workspace_snapshot(repo)
+    assert ".work/tui-src/" in first or ".work/tui-src" in first
+    assert first == second
+    assert "link-to-nested" in first
 
 
 def _prepare_scope_baseline_round(tmp_path, monkeypatch):
@@ -601,3 +612,14 @@ def test_save_state_persists_baseline_when_only_baseline_changed(tmp_path):
     orchestrator._save_state(state, paths=paths)
     saved = json.loads(paths.state.read_text(encoding="utf-8"))
     assert saved["scope_workspace_baseline"] == {"a.txt": "d2"}
+
+
+def test_scope_snapshot_tracks_untracked_metadata_without_reading_content(tmp_path):
+    """Untracked paths are fingerprinted by lstat metadata; a size change is visible."""
+    repo = _make_repo(Path(tempfile.mkdtemp(dir=tmp_path)))
+    path = repo / "new-note.txt"
+    path.write_text("a", encoding="utf-8")
+    first = orchestrator._scope_workspace_snapshot(repo)
+    path.write_text("a much longer body", encoding="utf-8")
+    second = orchestrator._scope_workspace_snapshot(repo)
+    assert first["new-note.txt"] != second["new-note.txt"]

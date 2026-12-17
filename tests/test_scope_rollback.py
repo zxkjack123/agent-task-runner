@@ -114,8 +114,20 @@ def test_scope_rollback_removes_uncommitted_round_addition(round_repo):
     repo, *_ = round_repo
     (repo / "round-untracked.txt").write_text("round dirt\n", encoding="utf-8")
     enforce(round_repo)
-    assert not (repo / "round-untracked.txt").exists()
+    assert (repo / "round-untracked.txt").read_text() == "round dirt\n"
     assert (repo / "untracked.txt").read_text() == "precious untracked\n"
+
+
+def test_scope_uncommitted_outside_changes_do_not_violate_or_rollback(round_repo):
+    repo, base, head, state, paths = round_repo
+    (repo / "outside-wip.txt").write_text("concurrent work\n", encoding="utf-8")
+    orchestrator._enforce_card_scope(
+        state=state, task_card={"in_scope": ["own.txt", "new.txt"]},
+        base_sha=base, head_sha=head, paths=paths,
+    )
+    assert state.get("outcome") != "scope_violation"
+    assert (repo / "outside-wip.txt").read_text() == "concurrent work\n"
+    assert state["scope_workspace_unattributed"] == ["outside-wip.txt"]
 
 
 def test_scope_rollback_restores_round_deleted_file(round_repo):
@@ -150,9 +162,8 @@ def test_scope_rollback_backs_up_round_untracked_before_unlink(round_repo):
     repo, _, _, _, paths = round_repo
     (repo / "round-untracked.txt").write_text("human draft\n", encoding="utf-8")
     enforce(round_repo)
-    assert not (repo / "round-untracked.txt").exists()
-    backups = sorted((paths.dir / "scope-rollback-backup").rglob("round-untracked.txt"))
-    assert [b.read_text() for b in backups] == ["human draft\n"]
+    assert (repo / "round-untracked.txt").read_text() == "human draft\n"
+    assert not list((paths.dir / "scope-rollback-backup").rglob("round-untracked.txt"))
 
 
 def test_scope_rollback_records_symlink_as_a_link_not_its_target(round_repo, tmp_path):
@@ -161,9 +172,8 @@ def test_scope_rollback_records_symlink_as_a_link_not_its_target(round_repo, tmp
     outside.write_text("OUTSIDE PRECIOUS\n", encoding="utf-8")
     (repo / "round-untracked.txt").symlink_to(outside)
     enforce(round_repo)
-    assert not (repo / "round-untracked.txt").exists()
-    backups = sorted((paths.dir / "scope-rollback-backup").rglob("round-untracked.txt"))
-    assert [b.read_text() for b in backups] == [f"link:{outside}"]
+    assert (repo / "round-untracked.txt").is_symlink()
+    assert not list((paths.dir / "scope-rollback-backup").rglob("round-untracked.txt"))
     assert outside.read_text() == "OUTSIDE PRECIOUS\n"
 
 

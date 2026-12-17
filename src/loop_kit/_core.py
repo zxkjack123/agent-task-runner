@@ -21,6 +21,7 @@ import importlib.resources
 import json
 import math
 import os
+import stat
 import re
 import shutil
 import signal
@@ -11773,8 +11774,13 @@ def _scope_workspace_snapshot(repo_root: Path, paths: LoopPaths | None = None) -
     """Fingerprint dirty paths, including untracked files, before dispatch.
 
     Git/I/O failures are errors, never an empty baseline. Index and worktree
-    content both count: a pre-existing dirty path edited again is this round's
-    change. Symlinks are hashed as links, not followed outside the repository.
+    content both count for tracked paths: a pre-existing dirty path edited again
+    is this round's change. Symlinks are hashed as links, not followed outside
+    the repository. Untracked paths use filesystem metadata (mode/size/mtime)
+    instead of reading every file — a build cache can hold 10^5 untracked files,
+    and the old per-path ``git ls-files --stage`` call made the snapshot hang.
+    Directory entries (for example an untracked nested repository) are fingerprinted
+    by kind — and by HEAD when nested — instead of failing dispatch.
     Gitignored untracked files are not collected, so writes to them can escape scope detection.
     """
     bus_dir = (paths.dir if paths is not None else repo_root / ".loop").resolve()
@@ -11790,15 +11796,67 @@ def _scope_workspace_snapshot(repo_root: Path, paths: LoopPaths | None = None) -
     def git_paths(*args: str) -> set[str]:
         return set(filter(None, git_output(*args).split("\0")))
 
-    names = git_paths("diff", "--name-only", "--no-renames", "-z")
-    names |= git_paths("diff", "--cached", "--name-only", "--no-renames", "-z")
-    names |= git_paths("ls-files", "--others", "--exclude-standard", "-z")
+    tracked_names = git_paths("diff", "--name-only", "--no-renames", "-z")
+    tracked_names |= git_paths("diff", "--cached", "--name-only", "--no-renames", "-z")
+    untracked_names = git_paths("ls-files", "--others", "--exclude-standard", "-z")
+    untracked_only = untracked_names - tracked_names
+
+    # One index query for the whole snapshot. The previous implementation ran
+    # `git ls-files --stage -- <name>` once per dirty path; on a checkout with
+    # ~190k untracked files that kept the worker from starting for minutes.
+    staged_by_path: dict[str, list[str]] = {}
+    if tracked_names:
+        for entry in git_output("ls-files", "--stage", "-z").split("\0"):
+            if not entry or "\t" not in entry:
+                continue
+            meta, path_name = entry.split("\t", 1)
+            staged_by_path.setdefault(path_name, []).append(meta)
+
+    def dir_fingerprint(path: Path) -> bytes:
+        nested_git = (path / ".git").exists()
+        if nested_git:
+            try:
+                nested_head = _git_at(path, "rev-parse", "HEAD").strip()
+            except RuntimeError:
+                nested_head = "unborn"
+            return b"nested-git:" + nested_head.encode("utf-8")
+        return b"dir:"
+
+    parent_cache: dict[Path, Path] = {}
+
+    def in_bus(path: Path) -> bool:
+        parent = parent_cache.get(path.parent)
+        if parent is None:
+            parent = path.parent.resolve()
+            parent_cache[path.parent] = parent
+        return (parent / path.name).is_relative_to(bus_dir)
+
     snapshot: dict[str, str] = {}
-    for name in sorted(names):
+    for name in sorted(tracked_names | untracked_names):
         path = repo_root / name
         # ATR's own bus/log writes are not worker changes (including custom
         # loop directories). Do not rely on the repository ignoring .loop.
-        if (path.parent.resolve() / path.name).is_relative_to(bus_dir.resolve()):
+        if in_bus(path):
+            continue
+        if name in untracked_only:
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                snapshot[name] = hashlib.sha256(b"missing:").hexdigest()
+                continue
+            except OSError:
+                snapshot[name] = hashlib.sha256(b"stat-error:").hexdigest()
+                continue
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                content = b"link:" + os.fsencode(os.readlink(path))
+            elif stat.S_ISDIR(mode):
+                content = dir_fingerprint(path)
+            elif stat.S_ISREG(mode):
+                content = b"untracked-meta:" + f"{mode}:{st.st_size}:{st.st_mtime_ns}".encode("ascii")
+            else:
+                content = b"other:" + str(mode).encode("ascii")
+            snapshot[name] = hashlib.sha256(content).hexdigest()
             continue
         if path.is_symlink():
             content = b"link:" + os.fsencode(os.readlink(path))
@@ -11806,12 +11864,15 @@ def _scope_workspace_snapshot(repo_root: Path, paths: LoopPaths | None = None) -
             content = b"file:" + path.read_bytes()
         elif not path.exists():
             content = b"missing:"
+        elif path.is_dir():
+            content = dir_fingerprint(path)
         else:
-            raise RuntimeError(f"scope workspace snapshot unsupported path: {name}")
-        staged = git_output("ls-files", "--stage", "-z", "--", name)
+            # A filesystem entry outside the file/dir/link cases still gets a
+            # stable type marker instead of disabling dispatch (e.g. a FIFO).
+            content = b"other:" + str(path.lstat().st_mode).encode("ascii")
+        staged = "\0".join(staged_by_path.get(name, []))
         snapshot[name] = hashlib.sha256(content + b"\0index:" + staged.encode("utf-8")).hexdigest()
     return snapshot
-
 
 def _preserve_before_rollback(
     *, repo_root: Path, names: list[str], paths: LoopPaths | None = None,
@@ -11958,6 +12019,12 @@ def _enforce_card_scope(
 
     Deleting a pre-existing untracked path leaves it absent from the current dirty set;
     that deletion is not detected by the baseline comparison below.
+
+    Shared-workspace attribution: uncommitted snapshot deltas cannot be attributed to
+    this worker (another session may have written them), so they are recorded in
+    ``scope_workspace_unattributed`` as a warning only. Scope violations and rollback
+    are driven by the worker's own commit range; a violation here never rewrites or
+    deletes unrelated dirty paths.
     """
     own_round_paths = _own_round_paths(task_card, base_sha, head_sha, repo_root=repo_root)
     workspace_root = repo_root if repo_root is not None else ROOT
@@ -11965,9 +12032,17 @@ def _enforce_card_scope(
     workspace = (_scope_workspace_snapshot(workspace_root, paths)
                  if isinstance(baseline, dict) or (workspace_root / ".git").exists() else {})
     if isinstance(baseline, dict):
-        own_round_paths = sorted(set(own_round_paths) | {
+        unattributed = sorted(
             name for name, digest in workspace.items() if baseline.get(name) != digest
-        })
+        )
+        if unattributed:
+            warning = (
+                "scope_workspace_unattributed: workspace changes not present in this worker's "
+                "commit; excluded from scope violation and rollback: " + ", ".join(unattributed)
+            )
+            state["scope_workspace_unattributed"] = unattributed
+            state["scope_workspace_warning"] = warning
+            _log(warning, paths=paths)
     elif workspace or not (workspace_root / ".git").exists():
         # Legacy/direct callers have no pre-dispatch snapshot. Do not attribute
         # their existing dirt to this worker; committed scope checks still run.
