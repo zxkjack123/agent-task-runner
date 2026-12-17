@@ -3492,6 +3492,23 @@ def _build_dsh_command(
         # `--add-dir` is an app flag (it appears in `dsh --profile headless
         # --help`), so it belongs after `--json`, alongside `--session-id`.
         cmd.extend(["--add-dir", add_dir])
+    # PM worktree isolation: a linked worktree's Git metadata lives outside the
+    # session workspace, so the worker needs the repository's Git directory
+    # granted explicitly before `git commit` can write refs/objects. The caller
+    # supplies absolute physical directories (colon-separated).
+    extra_add_dirs = (os.environ.get("LOOP_DSH_EXTRA_ADD_DIRS") or "").strip()
+    if extra_add_dirs:
+        seen = {add_dir} if add_dir else set()
+        for raw_dir in extra_add_dirs.split(os.pathsep):
+            extra_dir = raw_dir.strip()
+            if not extra_dir or extra_dir in seen:
+                continue
+            if not os.path.isabs(extra_dir):
+                raise RuntimeError(
+                    f"LOOP_DSH_EXTRA_ADD_DIRS entry must be an absolute path: {extra_dir!r}"
+                )
+            seen.add(extra_dir)
+            cmd.extend(["--add-dir", extra_dir])
     if sid:
         cmd.extend(["--session-id", sid])
     cmd.append("-")

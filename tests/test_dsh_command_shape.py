@@ -406,6 +406,53 @@ def test_loop_dir_is_added_as_writable_dir(monkeypatch) -> None:
     assert cmd[cmd.index("--add-dir") + 1] == "/bus/T-1"
 
 
+def test_extra_add_dirs_grant_worktree_git_metadata(monkeypatch) -> None:
+    """A linked worktree's Git dir is outside the workspace; the caller grants it.
+
+    PM runs each auto-run card in its own worktree and passes the common Git dir
+    + per-worktree admin dir through LOOP_DSH_EXTRA_ADD_DIRS so the sandboxed
+    worker can commit (T-6634).
+    """
+    _publish_route("worker")
+    orchestrator._DISPATCH_LOOP_DIR.set("/bus/T-3")
+    monkeypatch.setenv("LOOP_DSH_EXTRA_ADD_DIRS", "/repo/.git:/repo/.git/worktrees/t1")
+
+    cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+
+    add_dirs = [cmd[i + 1] for i, token in enumerate(cmd) if token == "--add-dir"]
+    assert add_dirs == ["/bus/T-3", "/repo/.git", "/repo/.git/worktrees/t1"]
+
+
+def test_extra_add_dirs_deduplicate_loop_dir(monkeypatch) -> None:
+    _publish_route("worker")
+    orchestrator._DISPATCH_LOOP_DIR.set("/bus/T-4")
+    monkeypatch.setenv("LOOP_DSH_EXTRA_ADD_DIRS", "/bus/T-4:/repo/.git")
+
+    cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+
+    add_dirs = [cmd[i + 1] for i, token in enumerate(cmd) if token == "--add-dir"]
+    assert add_dirs == ["/bus/T-4", "/repo/.git"]
+
+
+def test_extra_add_dirs_reject_relative_path(monkeypatch) -> None:
+    _publish_route("worker")
+    orchestrator._DISPATCH_LOOP_DIR.set(None)
+    monkeypatch.setenv("LOOP_DSH_EXTRA_ADD_DIRS", "relative/.git")
+
+    with pytest.raises(RuntimeError, match="absolute path"):
+        orchestrator._build_dsh_command("/bin/dsh", "task")
+
+
+def test_no_extra_add_dir_when_unset(monkeypatch) -> None:
+    _publish_route("worker")
+    orchestrator._DISPATCH_LOOP_DIR.set(None)
+    monkeypatch.delenv("LOOP_DSH_EXTRA_ADD_DIRS", raising=False)
+
+    cmd, _, _ = orchestrator._build_dsh_command("/bin/dsh", "task")
+
+    assert "--add-dir" not in cmd
+
+
 def test_add_dir_follows_json_and_precedes_stdin() -> None:
     """`--add-dir` is an app flag, so it must sit after `--json`.
 
