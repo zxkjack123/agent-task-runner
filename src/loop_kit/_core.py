@@ -5684,16 +5684,16 @@ def _run_auto_dispatch(
                 actual_cwd = Path(cwd) if cwd is not None else ROOT
                 if backend.strip().lower() == BACKEND_DSH:
                     _assert_dsh_env_layer(actual_cwd, role=role)
-                git_file = actual_cwd / ".git"
-                if git_file.is_file() and not git_file.is_dir():
-                    try:
-                        gitdir_raw = git_file.read_text(encoding="utf-8").strip()
-                        if gitdir_raw.startswith("gitdir: "):
-                            gitdir = gitdir_raw[len("gitdir: ") :]
-                            proc_env["GIT_DIR"] = gitdir
-                            proc_env["GIT_WORK_TREE"] = str(actual_cwd)
-                    except OSError:
-                        pass
+                # Do not export GIT_DIR/GIT_WORK_TREE to dispatched agents.  A
+                # linked worktree's .git file is already resolved by git when
+                # the child runs with cwd=actual_cwd; exporting GIT_DIR leaks
+                # the parent repo's metadata path into test subprocesses, where
+                # an unrelated `git init` can write core.worktree back into the
+                # main checkout (.git/config) and redirect all later git calls
+                # (T-6640).  Scrub inherited values too: the child's cwd is the
+                # authoritative repo location.
+                proc_env.pop("GIT_DIR", None)
+                proc_env.pop("GIT_WORK_TREE", None)
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(actual_cwd),

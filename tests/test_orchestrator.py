@@ -16337,73 +16337,47 @@ def test_lock_release_without_acquire_is_noop(tmp_path: Path) -> None:
     lock_path.unlink(missing_ok=True)
 
 
-# ── G1.1: GIT_DIR worktree isolation tests ───────────────────────────────
+# ── G1.1: dispatch GIT env isolation (T-6640) ────────────────────────────
 
 
-class TestGITDirWorktreeIsolation:
-    def test_git_dir_set_when_cwd_is_worktree(self, tmp_path, monkeypatch):
-        """When cwd has .git as a file (worktree), Popen env includes GIT_DIR."""
-        import os as _os
-        import subprocess
+def test_run_auto_dispatch_scrubs_git_env_for_worktree(tmp_path, monkeypatch):
+    """A worktree dispatch must not export GIT_DIR/GIT_WORK_TREE.
 
-        call_kwargs = {}
-        orig_popen = subprocess.Popen
+    The linked worktree's .git file is resolved by git from cwd.  Exporting
+    GIT_DIR into the agent (and its test subprocesses) let a temp `git init`
+    write core.worktree into the main repo's .git/config (T-6640).
+    """
+    wt_dir = tmp_path / "worktree"
+    wt_dir.mkdir()
+    gitdir_path = tmp_path / "gitdir" / "lane_main"
+    gitdir_path.mkdir(parents=True)
+    (wt_dir / ".git").write_text(f"gitdir: {gitdir_path}\n", encoding="utf-8")
 
-        def capture_popen(cmd, **kwargs):
-            call_kwargs.update(kwargs)
-            return orig_popen(["echo", "ok"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        orchestrator,
+        "_agent_command",
+        lambda backend, prompt: (["codex.exe", "exec", "short instruction"], None, "STDIN_PAYLOAD"),
+    )
+    monkeypatch.setattr(orchestrator, "_log", lambda msg: None)
+    monkeypatch.setattr(orchestrator, "_feed_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator, "_write_dispatch_log", lambda *args, **kwargs: None)
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "inherited-gitdir"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(wt_dir))
 
-        monkeypatch.setattr(subprocess, "Popen", capture_popen)
+    def fake_popen(cmd, **kwargs):
+        captured["env"] = kwargs.get("env")
+        captured["cwd"] = kwargs.get("cwd")
+        return _FakeProc(stdout_lines=['{"type":"thread.started","thread_id":"tid-1"}\n'])
 
-        wt_dir = tmp_path / "worktree"
-        wt_dir.mkdir()
-        gitdir_path = tmp_path / "gitdir" / "lane_main"
-        gitdir_path.mkdir(parents=True)
-        (wt_dir / ".git").write_text(f"gitdir: {gitdir_path}\n")
+    monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
 
-        # Inline the env-setting logic from _run_auto_dispatch (lines 3115-3126)
-        import pathlib
+    orchestrator._run_auto_dispatch("worker", "codex", "ignored", 30, cwd=wt_dir)
 
-        proc_env = _os.environ.copy()
-        actual_cwd = pathlib.Path(wt_dir)
-        git_file = actual_cwd / ".git"
-        if git_file.is_file() and not git_file.is_dir():
-            gitdir_raw = git_file.read_text(encoding="utf-8").strip()
-            if gitdir_raw.startswith("gitdir: "):
-                gitdir = gitdir_raw[len("gitdir: ") :]
-                proc_env["GIT_DIR"] = gitdir
-                proc_env["GIT_WORK_TREE"] = str(actual_cwd)
-
-        assert proc_env.get("GIT_DIR") == str(gitdir_path)
-        assert proc_env.get("GIT_WORK_TREE") == str(wt_dir)
-
-    def test_git_dir_not_set_when_git_is_directory(self, tmp_path, monkeypatch):
-        """When .git is a directory (normal repo), GIT_DIR is NOT set."""
-        import os as _os
-        import pathlib
-
-        (tmp_path / ".git").mkdir()
-        proc_env = _os.environ.copy()
-        git_file = pathlib.Path(tmp_path) / ".git"
-        if git_file.is_file() and not git_file.is_dir():
-            proc_env["GIT_DIR"] = "should_not_happen"
-        assert "GIT_DIR" not in proc_env
-
-    def test_git_dir_skip_on_broken_git_file(self, tmp_path, monkeypatch):
-        """When .git file has invalid format, GIT_DIR is NOT set."""
-        import os as _os
-        import pathlib
-
-        wt_dir = tmp_path / "worktree"
-        wt_dir.mkdir()
-        (wt_dir / ".git").write_text("this is not a valid gitdir reference\n")
-        proc_env = _os.environ.copy()
-        git_file = pathlib.Path(wt_dir) / ".git"
-        if git_file.is_file() and not git_file.is_dir():
-            gitdir_raw = git_file.read_text(encoding="utf-8").strip()
-            if gitdir_raw.startswith("gitdir: "):
-                proc_env["GIT_DIR"] = "should_not_happen"
-        assert "GIT_DIR" not in proc_env
+    assert captured["cwd"] == str(wt_dir)
+    env = captured["env"]
+    assert "GIT_DIR" not in env
+    assert "GIT_WORK_TREE" not in env
 
 
 # ── G2.1: _cleanup_stale_lock boundary tests ─────────────────────────────
