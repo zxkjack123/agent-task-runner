@@ -26,6 +26,7 @@ from typing import Any
 import pytest
 
 from loop_kit import orchestrator
+from test_orchestrator import _FakeProc
 
 
 @dataclass
@@ -422,6 +423,148 @@ def test_extract_dsh_usage_payload_multi_chunk_max_total() -> None:
     events = [chunk(100, 1, 2), chunk(500, 50, 60), chunk(None, 7, 8)]
     payload = orchestrator._extract_dsh_usage_payload(events)
     assert payload == {"input_tokens": 50, "output_tokens": 60, "total_tokens": 500}
+
+
+# ── CLI NDJSON usage parsing + --json fallback (RES-1 / RES-2) ────────────
+
+
+def test_dsh_usage_ndjson_parse(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """CLI ``--json`` NDJSON usage must land in dispatch runtime fields."""
+    ndjson_lines = [
+        json.dumps({"type": "session", "sessionId": "usage-session", "cwd": "/tmp"}),
+        json.dumps(
+            {
+                "type": "status",
+                "phase": "step_end",
+                "turn": 1,
+                "step": 1,
+                "usage": {
+                    "inputTokens": 223,
+                    "outputTokens": 3,
+                    "cacheReadTokens": 9344,
+                    "cacheWriteTokens": 0,
+                    "totalTokens": 9570,
+                },
+            }
+        ),
+        json.dumps({"type": "final", "sessionId": "usage-session", "text": "OK"}),
+    ]
+    stdout = "\n".join(ndjson_lines)
+    assert orchestrator._extract_dsh_cli_usage_payload(stdout) == {
+        "input_tokens": 223,
+        "output_tokens": 3,
+        "total_tokens": 9570,
+        "cache_read_tokens": 9344,
+    }
+    assert orchestrator._extract_dsh_cli_usage_payload("plain legacy output\n") == {}
+
+    monkeypatch.delenv("LOOP_DSH_EXTRA_ADD_DIRS", raising=False)
+    monkeypatch.setattr(orchestrator, "_dsh_sdk_available", lambda: False)
+    monkeypatch.setattr(orchestrator, "_log", lambda msg, paths=None: None)
+    monkeypatch.setattr(orchestrator, "_write_dispatch_log", lambda *args, **kwargs: None)
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        orchestrator,
+        "_feed_event",
+        lambda event, *, level="info", data=None, paths=None: events.append((event, dict(data or {}))),
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "_agent_command",
+        lambda backend, prompt, resume_session_id=None: (
+            ["dsh", "--profile", "headless", "--json", "-"],
+            None,
+            prompt,
+        ),
+    )
+    monkeypatch.setattr(
+        orchestrator.subprocess,
+        "Popen",
+        lambda cmd, **kwargs: _FakeProc(
+            stdout_lines=[line + "\n" for line in ndjson_lines],
+            returncode=0,
+        ),
+    )
+
+    orchestrator._run_auto_dispatch(
+        "worker",
+        "dsh",
+        "hi",
+        timeout_sec=30,
+        cwd=tmp_path,
+        dispatch_retries=0,
+    )
+
+    complete = [d for e, d in events if e == orchestrator.FEED_DISPATCH_COMPLETE]
+    assert complete, "no dispatch_complete event"
+    data = complete[0]
+    assert data["input_tokens"] == 223
+    assert data["output_tokens"] == 3
+    assert data["total_tokens"] == 9570
+    assert data["cache_read_tokens"] == 9344
+    # ceil((223*43 + 3*129) / 1e6) = ceil(9976 / 1e6) = 1
+    assert data["cost_cents"] == 1
+
+
+def test_dsh_json_flag_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Legacy dsh rejecting ``--json`` retries the same round without it."""
+    monkeypatch.delenv("LOOP_DSH_EXTRA_ADD_DIRS", raising=False)
+    monkeypatch.setattr(orchestrator, "_dsh_sdk_available", lambda: False)
+    monkeypatch.setattr(orchestrator, "_log", lambda msg, paths=None: None)
+    monkeypatch.setattr(orchestrator, "_write_dispatch_log", lambda *args, **kwargs: None)
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        orchestrator,
+        "_feed_event",
+        lambda event, *, level="info", data=None, paths=None: events.append((event, dict(data or {}))),
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "_agent_command",
+        lambda backend, prompt, resume_session_id=None: (
+            ["dsh", "--profile", "headless", "--json", "-"],
+            None,
+            prompt,
+        ),
+    )
+    seen_cmds: list[list[str]] = []
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        seen_cmds.append(list(cmd))
+        if len(seen_cmds) == 1:
+            return _FakeProc(
+                stdout_lines=[],
+                stderr_lines=["error: unknown option '--json'\n"],
+                returncode=1,
+            )
+        return _FakeProc(
+            stdout_lines=[
+                json.dumps({"type": "session", "sessionId": "legacy-session"}) + "\n",
+                json.dumps({"type": "text", "text": "OK"}) + "\n",
+                json.dumps({"type": "final", "sessionId": "legacy-session", "text": "OK"}) + "\n",
+            ],
+            returncode=0,
+        )
+
+    monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
+
+    session_id = orchestrator._run_auto_dispatch(
+        "worker",
+        "dsh",
+        "hi",
+        timeout_sec=30,
+        cwd=tmp_path,
+        dispatch_retries=0,
+    )
+
+    assert len(seen_cmds) == 2, f"expected --json attempt + legacy retry, got {seen_cmds}"
+    assert "--json" in seen_cmds[0], "default invocation must keep requesting --json"
+    assert "--json" not in seen_cmds[1], "legacy retry must drop --json"
+    assert seen_cmds[0][:3] == seen_cmds[1][:3] == ["dsh", "--profile", "headless"]
+    assert seen_cmds[0][-1] == seen_cmds[1][-1] == "-"
+    assert session_id == "legacy-session"
+    complete = [d for e, d in events if e == orchestrator.FEED_DISPATCH_COMPLETE]
+    assert complete, "legacy retry must complete instead of failing the round"
 
 
 # ── usage callback (PM #3371 T1.2) ────────────────────────────────────────
@@ -1083,6 +1226,7 @@ print(json.dumps({"type": "final", "sessionId": "session-stub-1", "reason": {"ki
     )
     stub.chmod(0o755)
 
+    monkeypatch.delenv("LOOP_DSH_EXTRA_ADD_DIRS", raising=False)
     monkeypatch.setenv("LOOP_DSH_EXE", str(stub))
     cmd, sid, stdin_text = orchestrator._agent_command("dsh", "Reply with the single word: pong")
     assert sid is None

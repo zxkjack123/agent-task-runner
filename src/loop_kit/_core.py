@@ -3771,6 +3771,95 @@ def _extract_dsh_usage_payload(events: object) -> dict[str, object]:
     return payload
 
 
+def _is_dsh_unknown_json_option_error(stderr: str, stdout: str = "") -> bool:
+    """Return True when a dsh CLI run failed because it does not know ``--json``.
+
+    Older dsh builds predate the headless app's ``--json`` flag and abort with
+    an option-parser message such as ``error: unknown option '--json'`` (or the
+    equivalent ``unrecognized``/``invalid option`` wording). Only that specific
+    failure triggers the legacy retry; every other dispatch error keeps its
+    existing retry/permanent-error handling.
+    """
+    text = f"{stderr}\n{stdout}".lower()
+    if "--json" not in text:
+        return False
+    for line in text.splitlines():
+        if "--json" not in line:
+            continue
+        if any(
+            marker in line
+            for marker in (
+                "unknown option",
+                "unrecognized option",
+                "invalid option",
+                "unknown flag",
+                "unrecognized flag",
+                "unsupported option",
+                "unknown argument",
+                "unrecognized argument",
+            )
+        ):
+            return True
+    return False
+
+
+def _extract_dsh_cli_usage_payload(stdout: str) -> dict[str, object]:
+    """Extract token usage from ``dsh --json`` NDJSON stdout.
+
+    The headless CLI reports usage on ``status``/``step_end`` lines:
+
+    ``{"type":"status","phase":"step_end","usage":{"inputTokens":...,
+    "outputTokens":...,"cacheReadTokens":...,"totalTokens":...}}``
+
+    Pick the snapshot with the largest ``totalTokens`` (same cumulative-snapshot
+    semantics as ``_extract_dsh_usage_payload``), map camelCase to snake_case,
+    and keep ``cacheReadTokens`` when the CLI provides it. Non-JSON output and
+    malformed lines are skipped so plain-text legacy output yields ``{}``.
+    """
+    best: dict[str, object] | None = None
+    best_total: int = -1
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        usage = event.get("usage")
+        if not isinstance(usage, dict):
+            data = event.get("data")
+            chunk = data.get("chunk") if isinstance(data, dict) else None
+            usage = chunk.get("usage") if isinstance(chunk, dict) else None
+        if not isinstance(usage, dict):
+            continue
+        total = _coerce_non_negative_int(usage.get("totalTokens"))
+        total_key = total if total is not None else -1
+        if best is None or total_key >= best_total:
+            best = usage
+            best_total = total_key
+    if best is None:
+        return {}
+    payload: dict[str, object] = {}
+    for camel, snake in (
+        ("inputTokens", "input_tokens"),
+        ("outputTokens", "output_tokens"),
+        ("totalTokens", "total_tokens"),
+        ("cacheReadTokens", "cache_read_tokens"),
+    ):
+        value = _coerce_non_negative_int(best.get(camel))
+        if value is not None:
+            payload[snake] = value
+    if "total_tokens" not in payload:
+        input_tokens = payload.get("input_tokens")
+        output_tokens = payload.get("output_tokens")
+        if isinstance(input_tokens, int) and isinstance(output_tokens, int):
+            payload["total_tokens"] = input_tokens + output_tokens
+    return payload
+
+
 def _dsh_event_summary(role: str, event: object) -> str | None:
     """Map one SDK RunResult event to a stream summary; None = skip."""
     if not isinstance(event, dict):
@@ -5725,6 +5814,43 @@ def _run_auto_dispatch(
                         summary_callback=_on_summary,
                         stdout_line_callback=_on_stdout_line,
                     )
+                    if (
+                        returncode != 0
+                        and not timed_out
+                        and backend.strip().lower() == BACKEND_DSH
+                        and "--json" in cmd
+                        and _is_dsh_unknown_json_option_error(stderr, stdout)
+                    ):
+                        fallback_cmd = [token for token in cmd if token != "--json"]
+                        _log(
+                            f"dsh CLI does not support --json (legacy build); "
+                            f"retrying role={role} without --json"
+                        )
+                        _unregister_active_family(role)
+                        cmd = fallback_cmd
+                        proc = subprocess.Popen(
+                            cmd,
+                            cwd=str(actual_cwd),
+                            env=proc_env,
+                            stdin=(subprocess.PIPE if stdin_text is not None else None),
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            **popen_tree_kwargs(),
+                        )
+                        _register_active_family(role, getattr(proc, "pid", None))
+                        stdout, stderr, returncode, timed_out = _collect_streamed_process_output(
+                            proc,
+                            role=role,
+                            backend=backend,
+                            parse_event_fn=parse_event_fn,
+                            stdin_text=stdin_text,
+                            timeout_sec=timeout_sec,
+                            verbose=verbose,
+                            summary_callback=_on_summary,
+                            stdout_line_callback=_on_stdout_line,
+                        )
                 except KeyboardInterrupt:
                     _terminate_subprocess_on_interrupt(
                         proc,
@@ -5757,10 +5883,13 @@ def _run_auto_dispatch(
                     # in flight. The terminal reaper reads this registry, so a
                     # completed attempt must not leave a stale pgid behind.
                     _unregister_active_family(role)
+                if backend.strip().lower() == BACKEND_DSH:
+                    dsh_usage_payload.update(_extract_dsh_cli_usage_payload(stdout))
             # PM #3371: cost/token runtime fields for in-process (dsh)
-            # dispatch only — subprocess backends pass None (zero change).
+            # dispatch and the dsh CLI route. Other subprocess backends pass
+            # None (zero change).
             report_runtime_fields: dict[str, object] | None = None
-            if sdk_path_active:
+            if sdk_path_active or backend.strip().lower() == BACKEND_DSH:
                 report_runtime_fields = {
                     key: value
                     for key, value in _runtime_cost_and_token_fields(dsh_usage_payload, backend=backend).items()
@@ -7204,6 +7333,9 @@ def _runtime_cost_and_token_fields(payload: dict[str, object], *, backend: str) 
             total_tokens=total_tokens,
         )
     )
+    cache_read_tokens = _coerce_non_negative_int(payload.get("cache_read_tokens"))
+    if cache_read_tokens is not None:
+        fields["cache_read_tokens"] = cache_read_tokens
     return fields
 
 
