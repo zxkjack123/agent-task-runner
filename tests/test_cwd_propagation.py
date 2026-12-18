@@ -18,6 +18,13 @@ from test_verification_blocks import (
 from loop_kit import orchestrator as loop
 
 
+@pytest.fixture(autouse=True)
+def _clear_inherited_git_env(monkeypatch):
+    """Keep tmp git repos independent of an inherited worktree git context."""
+    for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.mark.parametrize("cwd", [None, "", "/target/repo"])
 def test_single_round_argv_cwd(cwd):
     cmd = loop._single_round_subprocess_cmd(config=loop.RunConfig(task_path="x.json", cwd=cwd), round_num=1)
@@ -220,3 +227,129 @@ def test_auto_dispatch_passes_task_cwd(monkeypatch, tmp_path):
             "T-6534", 2, tmp_path / "report.json", state={},
         )
     assert captured == ["/target/repo"]
+
+
+def _commit_file(repo, name):
+    (repo / name).write_text("clean\n", encoding="utf-8")
+    subprocess.run(["git", "add", name], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", f"add {name}"], cwd=repo, check=True)
+
+
+def _stage_repos(tmp_path, monkeypatch, *, dispatcher_dirty, target_dirty):
+    dispatcher = tmp_path / "dispatcher"
+    target = tmp_path / "target"
+    _init_repo(dispatcher)
+    _init_repo(target)
+    _commit_file(dispatcher, "dispatcher.txt")
+    _commit_file(target, "target.txt")
+    if dispatcher_dirty:
+        (dispatcher / "dispatcher.txt").write_text("dirty dispatcher\n", encoding="utf-8")
+    if target_dirty:
+        (target / "target.txt").write_text("dirty target\n", encoding="utf-8")
+    monkeypatch.chdir(dispatcher)
+    _configure(monkeypatch, dispatcher)
+    task_path = _write_card(
+        dispatcher,
+        {"task_id": TASK_ID, "goal": "directional clean worktree gate", "in_scope": ["src/**"]},
+    )
+    return dispatcher, target, task_path
+
+
+def _invoke_admission(entry, monkeypatch, task_path, target, reached, *, allow_dirty=False):
+    config = loop.RunConfig(task_path=str(task_path), cwd=str(target), allow_dirty=allow_dirty)
+    if entry == "cmd_run":
+        class _NoopLock:
+            def release(self):
+                return None
+
+        monkeypatch.setattr(loop, "_acquire_repo_lock", lambda paths=None, **kwargs: _NoopLock())
+        monkeypatch.setattr(loop, "_acquire_run_lock", lambda paths=None, **kwargs: _NoopLock())
+
+        def main_loop(**kwargs):
+            reached.append(str(kwargs["config"].cwd))
+            raise _StopRound
+
+        monkeypatch.setattr(loop, "_main_loop", main_loop)
+        loop.cmd_run(config, single_round=False, round_num=None)
+        return
+
+    for name in ("_write_task_card_status", "_prepare_bus_file", "_archive_bus_file", "_feed_event"):
+        monkeypatch.setattr(loop, name, lambda *a, **kw: None)
+    monkeypatch.setattr(loop, "_prune_stale_worktrees", lambda paths=None: 0)
+
+    def child(**kwargs):
+        reached.append(str(kwargs["config"].cwd))
+        raise _StopRound
+
+    monkeypatch.setattr(loop, "_single_round_subprocess_cmd", child)
+    loop._run_multi_round_via_subprocess(config=config, worktree_checked=False)
+
+
+@pytest.mark.parametrize("entry", ["outer_gate", "cmd_run"])
+def test_outer_gate_target_repo_clean_dispatcher_dirty(tmp_path, monkeypatch, entry):
+    _dispatcher, target, task_path = _stage_repos(
+        tmp_path, monkeypatch, dispatcher_dirty=True, target_dirty=False,
+    )
+    reached = []
+    with pytest.raises(_StopRound):
+        _invoke_admission(entry, monkeypatch, task_path, target, reached)
+    assert reached == [str(target)]
+
+
+@pytest.mark.parametrize("entry", ["outer_gate", "cmd_run"])
+def test_outer_gate_target_repo_dirty_blocked(tmp_path, monkeypatch, capsys, entry):
+    _dispatcher, target, task_path = _stage_repos(
+        tmp_path, monkeypatch, dispatcher_dirty=False, target_dirty=True,
+    )
+    reached = []
+    with pytest.raises(SystemExit) as exc:
+        _invoke_admission(entry, monkeypatch, task_path, target, reached)
+    assert exc.value.code == loop.EXIT_DIRTY_WORKTREE
+    err = capsys.readouterr().err
+    assert "dirty git working tree" in err
+    assert "target.txt" in err
+    assert "dispatcher.txt" not in err
+    assert reached == []
+
+    reached_allow = []
+    with pytest.raises(_StopRound):
+        _invoke_admission(entry, monkeypatch, task_path, target, reached_allow, allow_dirty=True)
+    assert reached_allow == [str(target)]
+
+
+def test_repo_mutex_root_follows_target_cwd(tmp_path, monkeypatch, capsys):
+    dispatcher, target, task_path = _stage_repos(
+        tmp_path, monkeypatch, dispatcher_dirty=False, target_dirty=False,
+    )
+    target_lock_path = loop._repo_lock_path(root=target)
+    assert target_lock_path != loop._repo_lock_path(root=dispatcher)
+
+    reached = []
+
+    def main_loop(**kwargs):
+        reached.append(str(kwargs["config"].cwd))
+        raise _StopRound
+
+    monkeypatch.setattr(loop, "_main_loop", main_loop)
+    config = loop.RunConfig(task_path=str(task_path), cwd=str(target))
+
+    # A held dispatcher lock must not block a run whose task repo is target.
+    dispatcher_lock = loop._LoopLock(loop._repo_lock_path(root=dispatcher))
+    dispatcher_lock.acquire()
+    try:
+        with pytest.raises(_StopRound):
+            loop.cmd_run(config, single_round=False, round_num=None)
+    finally:
+        dispatcher_lock.release()
+    assert reached == [str(target)]
+
+    # Conversely, a held target lock must block the run.
+    target_lock = loop._LoopLock(target_lock_path)
+    target_lock.acquire()
+    try:
+        with pytest.raises(SystemExit) as exc:
+            loop.cmd_run(config, single_round=False, round_num=None)
+    finally:
+        target_lock.release()
+    assert exc.value.code == loop.EXIT_LOCK_FAILURE
+    assert str(target_lock_path) in capsys.readouterr().err

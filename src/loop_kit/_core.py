@@ -1925,7 +1925,7 @@ def _pid_is_live(pid: int) -> bool:
     return True
 
 
-def _acquire_repo_lock(paths: LoopPaths | None = None) -> _LoopLock:
+def _acquire_repo_lock(paths: LoopPaths | None = None, root: Path | None = None) -> _LoopLock:
     """Acquire the repo-level mutex. flock is the sole authority.
 
     Never unlinks the lock file (avoids the unlink->recreate inode race present
@@ -1933,7 +1933,7 @@ def _acquire_repo_lock(paths: LoopPaths | None = None) -> _LoopLock:
     successful acquisition; on conflict it is read for diagnostics only.
     """
     _ = paths  # interface symmetry with _acquire_run_lock
-    lock_path = _repo_lock_path()
+    lock_path = _repo_lock_path(root=root)
     try:
         lock = _LoopLock(lock_path)
         lock.acquire()
@@ -11005,10 +11005,14 @@ def _parse_porcelain_path(raw: str) -> str:
     return text.replace("\\", "/")
 
 
-def _dirty_tracked_paths() -> list[str]:
-    if not _is_git_repo_root(ROOT):
+def _dirty_tracked_paths(root: Path | None = None) -> list[str]:
+    repo_root = root if root is not None else ROOT
+    if not _is_git_repo_root(repo_root):
         return []
-    status = _git("status", "--porcelain")
+    if root is not None:
+        status = _git_at(repo_root, "status", "--porcelain")
+    else:
+        status = _git("status", "--porcelain")
     dirty: list[str] = []
     for raw in status.splitlines():
         if len(raw) < 3:
@@ -12915,12 +12919,13 @@ def _enforce_clean_worktree_or_exit(
     allow_dirty: bool,
     warn_only: bool = False,
     task_scope: Iterable[str] = (),
+    repo_root: Path | None = None,
 ) -> None:
     # `warn_only` is used ONLY for daemon idle tolerance (PM #2747): a daemon
     # with a task card on a dirty tree proceeds after warning instead of hard
     # failing. Explicit-mode invocations keep the hard-fail semantics.
     try:
-        dirty = _dirty_tracked_paths()
+        dirty = _dirty_tracked_paths(repo_root) if repo_root is not None else _dirty_tracked_paths()
         if not dirty:
             return
         _log(f"Dirty working tree detected ({len(dirty)} tracked files)")
@@ -16612,7 +16617,13 @@ def _run_multi_round_via_subprocess(
 ) -> None:
     resolved_paths = _resolve_paths(paths)
     if not worktree_checked:
-        _enforce_clean_worktree_or_exit(allow_dirty=config.allow_dirty)
+        if config.cwd:
+            _enforce_clean_worktree_or_exit(
+                allow_dirty=config.allow_dirty,
+                repo_root=Path(config.cwd),
+            )
+        else:
+            _enforce_clean_worktree_or_exit(allow_dirty=config.allow_dirty)
 
     # PM #3263 W-2: snapshot the session wallclock deadline up front. The
     # stale-state cleanup below may reset state.json, so the value must be
@@ -17147,6 +17158,7 @@ def cmd_run(
     resolved_paths = _resolve_paths(paths)
     global _stored_paths
     _stored_paths = resolved_paths
+    task_repo_root = Path(config.cwd) if config.cwd else None
     try:
         _validate_run_config(config)
         lock: _LoopLock | None = None
@@ -17161,7 +17173,10 @@ def cmd_run(
             # still release the repo lock (B7).
             if not single_round:
                 try:
-                    repo_lock = _acquire_repo_lock(paths=resolved_paths)
+                    if task_repo_root is not None:
+                        repo_lock = _acquire_repo_lock(paths=resolved_paths, root=task_repo_root)
+                    else:
+                        repo_lock = _acquire_repo_lock(paths=resolved_paths)
                 except RuntimeError as e:
                     print(f"Error: {e}", file=sys.stderr)
                     raise StateError(str(e)) from e
@@ -17198,11 +17213,19 @@ def cmd_run(
                     except (ConfigError, LoopKitError):
                         task_card = {}
                     task_scope = task_card.get("in_scope", [])
-                _enforce_clean_worktree_or_exit(
-                    allow_dirty=config.allow_dirty,
-                    warn_only=daemon_mode,
-                    task_scope=task_scope,
-                )
+                if task_repo_root is not None:
+                    _enforce_clean_worktree_or_exit(
+                        allow_dirty=config.allow_dirty,
+                        warn_only=daemon_mode,
+                        task_scope=task_scope,
+                        repo_root=task_repo_root,
+                    )
+                else:
+                    _enforce_clean_worktree_or_exit(
+                        allow_dirty=config.allow_dirty,
+                        warn_only=daemon_mode,
+                        task_scope=task_scope,
+                    )
 
             if resume and single_round:
                 print("Error: --resume cannot be combined with --single-round", file=sys.stderr)
