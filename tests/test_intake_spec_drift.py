@@ -131,10 +131,10 @@ def test_layered_exit_summary(tmp_path, capsys, structural, strict, expected):
 
 @_requires_real_fixtures
 @pytest.mark.parametrize("gate,old,wrong", [
-    ("G1", "B:4981–4992", "B:4962–4973"),
+    ("G1", "B:5018–5056", "B:5017–5055"),
     ("G3", "D:488–525", "D:487–524"),
     ("G7", "D:356–404", "D:355–403"),
-    ("G8", "D:560–568", "D:559–567"),
+    ("G8", "D:611–619", "D:610–618"),
 ])
 def test_real_gate_inline_old_range(tmp_path, capsys, gate, old, wrong):
     text = SPEC_PATH.read_text(encoding="utf-8")
