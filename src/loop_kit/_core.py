@@ -4561,6 +4561,100 @@ def _reviewer_patch_independence(patch: object) -> str:
     return "unknown"
 
 
+_MODEL_FAMILY_PREFIXES = (
+    ("deepseek", "deepseek"), ("chatgpt", "gpt"), ("gpt", "gpt"),
+    ("o1", "gpt"), ("o3", "gpt"), ("o4", "gpt"), ("claude", "claude"),
+    ("gemini", "gemini"), ("glm", "glm"), ("qwen", "qwen"),
+    ("kimi", "kimi"), ("moonshot", "kimi"),
+)
+
+
+def _identity_family(model: object) -> str:
+    if not isinstance(model, str) or not model.strip():
+        return "unknown"
+    raw = model.strip().lower()
+    for candidate in (raw, raw.rsplit("/", 1)[-1]):
+        for prefix, family in _MODEL_FAMILY_PREFIXES:
+            if candidate.startswith(prefix):
+                return family
+    return "unknown"
+
+
+def _session_identity(session_id: object) -> tuple[str | None, str | None, str | None]:
+    """Read provider/model from the actual session log; never trust model output."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        return None, None, None
+    root = Path(os.environ.get("DSH_SESSIONS_ROOT", str(Path.home() / ".dsh" / "sessions"))).expanduser()
+    candidates = [root / session_id, *sorted(root.glob(f"*/{session_id}"))]
+    session_dir = next((p for p in candidates if p.is_dir()), None)
+    if session_dir is None:
+        return None, None, None
+    for path in (session_dir / "session.v4.jsonl", session_dir / "session.v4.jsonl.zstd"):
+        if not path.is_file():
+            continue
+        try:
+            if path.suffix == ".zstd":
+                proc = subprocess.run(["zstd", "-dc", str(path)], capture_output=True, timeout=10, check=False)
+                if proc.returncode != 0:
+                    continue
+                text = proc.stdout.decode("utf-8", "replace")
+            else:
+                text = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, subprocess.SubprocessError):
+            continue
+        provider = model = None
+        parsed = False
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            parsed = True
+            sources = [event, event.get("data")]
+            for source in sources:
+                if not isinstance(source, dict):
+                    continue
+                provider = provider or source.get("agentProvider") or source.get("provider")
+                model = model or source.get("agentModel") or source.get("model")
+                header = source.get("header")
+                config = header.get("config") if isinstance(header, dict) else None
+                if isinstance(config, dict):
+                    provider = provider or config.get("provider")
+                    model = model or config.get("model")
+        if parsed and isinstance(provider, str) and isinstance(model, str):
+            return provider.strip(), model.strip(), str(path.resolve())
+    return None, None, None
+
+
+def _last_success_session(log: Path, round_num: int | None = None) -> str | None:
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    sid = None
+    successful = False
+    entry_round: int | None = None
+    for line in lines:
+        if line.startswith("[") and "returncode=" in line:
+            successful = "returncode=0" in line
+            sid = None
+            entry_round = None
+        elif line.startswith("round="):
+            try:
+                entry_round = int(line.split("=", 1)[1].strip())
+            except ValueError:
+                entry_round = None
+        elif successful and line.startswith("session_id="):
+            value = line.split("=", 1)[1].strip()
+            if value:
+                sid = value
+        elif line.startswith("-" * 10) and successful and sid and (round_num is None or entry_round == round_num):
+            return sid
+    return sid if successful and (round_num is None or entry_round == round_num) else None
+
+
 def _reviewer_dispatch_identity(
     paths: LoopPaths, *, task_id: str, run_id: str, round_num: int
 ) -> dict[str, object]:
@@ -4571,7 +4665,7 @@ def _reviewer_dispatch_identity(
     Within one round, later successful dispatches overwrite earlier successes;
     failed attempts leave the last success intact (not per-dispatch binding).
     """
-    unknown: dict[str, object] = {"patch": None, "independence": "unknown", "evidence": None}
+    unknown: dict[str, object] = {"patch": None, "independence": "unknown", "reason": "missing identity", "evidence": None}
     try:
         record = json.loads((paths.logs / "reviewer_identity.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -4584,11 +4678,29 @@ def _reviewer_dispatch_identity(
     identity = record.get("identity")
     if not isinstance(identity, dict):
         return unknown
-    derived = _reviewer_patch_independence(identity.get("patch"))
-    if identity.get("independence") != derived:
-        identity["warning"] = "stored independence disagrees with patch; recomputed from patch"
-        _log(f"Warning: reviewer identity {identity['warning']}", paths=paths)
-    identity["independence"] = derived
+    reviewer_sid = identity.get("session_id")
+    worker_sid = identity.get("worker_session_id") or _last_success_session(paths.logs / "worker_dispatch.log", round_num)
+    rp, rm, rlog = _session_identity(reviewer_sid)
+    wp, wm, wlog = _session_identity(worker_sid)
+    identity.update({"session_id": reviewer_sid, "provider": rp, "model": rm,
+                     "family": _identity_family(rm), "worker_session_id": worker_sid,
+                     "worker_provider": wp, "worker_model": wm,
+                     "worker_family": _identity_family(wm)})
+    reason = None
+    if not reviewer_sid or not worker_sid:
+        reason = "missing reviewer or worker session_id"
+    elif not rlog or not wlog:
+        reason = "session log missing or unreadable"
+    elif not rp or not rm or not wp or not wm or rp.lower() in {"auto", "unknown"} or wp.lower() == "unknown" or _identity_family(rm) == "unknown" or _identity_family(wm) == "unknown":
+        reason = "provider/model unresolved or auto/unknown"
+    elif _identity_family(rm) == _identity_family(wm):
+        reason = "reviewer and worker are same model family"
+    identity["independence"] = "cross-family" if reason is None else ("fallback-same-family" if "same model family" in reason else "unknown")
+    identity["reason"] = reason
+    prior_evidence = identity.get("evidence") if isinstance(identity.get("evidence"), dict) else {}
+    identity["evidence"] = {"log_path": prior_evidence.get("log_path"), "timestamp": prior_evidence.get("timestamp"),
+                             "reviewer_session_log": rlog, "worker_dispatch_log": str((paths.logs / "worker_dispatch.log").resolve()),
+                             "worker_session_log": wlog}
     patch = identity.get("patch")
     identity["patch_basename"] = Path(patch).name if isinstance(patch, str) and patch else None
     return identity
@@ -4607,6 +4719,12 @@ def _write_dispatch_log(
     timestamp = _ts()
     with open(log, "a", encoding="utf-8") as f:
         f.write(f"[{timestamp}] role={role} returncode={result.returncode}\n")
+        try:
+            current_state = json.loads(resolved_paths.state.read_text(encoding="utf-8"))
+            if isinstance(current_state, dict) and current_state.get("round") is not None:
+                f.write(f"round={current_state['round']}\n")
+        except (OSError, ValueError):
+            pass
         if session_id:
             f.write(f"session_id={session_id}\n")
         f.write(f"cmd={' '.join(cmd)}\n")
@@ -4632,13 +4750,16 @@ def _write_dispatch_log(
             if index < len(cmd):
                 patch = cmd[index]
         basename = Path(patch).name if patch else None
-        independence = _reviewer_patch_independence(patch)
+        independence = "unknown"
         try:
             state = json.loads(resolved_paths.state.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             state = {}
         if not isinstance(state, dict):
             state = {}
+        worker_sid = _last_success_session(resolved_paths.logs / "worker_dispatch.log", state.get("round"))
+        reviewer_provider, reviewer_model, reviewer_log = _session_identity(session_id)
+        worker_provider, worker_model, worker_log = _session_identity(worker_sid)
         _atomic_write_json(resolved_paths.logs / "reviewer_identity.json", {
             "task_id": state.get("task_id"),
             "run_id": state.get("run_id"),
@@ -4647,6 +4768,14 @@ def _write_dispatch_log(
                 "patch": patch,
                 "patch_basename": basename,
                 "independence": independence,
+                "session_id": session_id,
+                "provider": reviewer_provider,
+                "model": reviewer_model,
+                "family": _identity_family(reviewer_model),
+                "worker_session_id": worker_sid,
+                "worker_provider": worker_provider,
+                "worker_model": worker_model,
+                "worker_family": _identity_family(worker_model),
                 "evidence": {"log_path": str(log.resolve()), "timestamp": timestamp},
             },
         })

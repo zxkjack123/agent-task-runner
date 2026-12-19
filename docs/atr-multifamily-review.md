@@ -1,5 +1,9 @@
 # ATR 多家族独立审阅评估：T-6681–T-6684 真实身份证据与分阶段结论
 
+## 实现状态（2026-12-19，T-6702）
+
+运行时身份采集已接入：reviewer rc=0 时，编排器从 dispatch 的 `session_id` 与 `~/.dsh/sessions` 会话日志解析 reviewer 和本轮 worker 的真实 `provider` / `model` / `family`，写入 `logs/reviewer_identity.json` 并回传 summary/review_report；缺失会话日志、reviewer `auto`/`unknown` provider、未知模型或同家族时均 fail closed（`independence` 不再是 cross-family）。`scripts/audit_reviewer_identity.py` 仍保持只读审计定位。T-6692–T-6695 已归档的旧回执未改写，其字段缺口见 T-6699 审计。
+
 ## 背景与实测证据
 
 ATR 现有审阅链路由编排器派发单个 reviewer，并用配置文件路径推断审阅独立性。为核验历史运行是否真的做到了跨模型家族审阅，T-6688 新增了只读审计脚本 `scripts/audit_reviewer_identity.py`：它读取每次运行的 `logs/worker_dispatch.log`、`logs/reviewer_dispatch.log` 中的 session id，再到 `~/.dsh/sessions` 下的会话日志中解析 worker 与 reviewer 的真实 `provider` / `model`，按模型家族分类后给出 `verdict`。该脚本不写回任何运行目录；输入缺失或不可解析时返回 `unknown`，不会静默判成 `cross_family`。
