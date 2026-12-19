@@ -74,6 +74,28 @@ MUTATIONS: list[tuple[str, str, str]] = [
 EQUIVALENT = {"M4 结构锚未命中时回退全命中"}
 
 
+def _clear_pyc(module_path: Path) -> None:
+    """Clear __pycache__/<mod>*.pyc for module_path to avoid stale bytecode reuse."""
+    cache_dir = module_path.parent / "__pycache__"
+    if not cache_dir.is_dir():
+        return
+    for stale in cache_dir.glob(f"{module_path.stem}*.pyc"):
+        stale.unlink(missing_ok=True)
+
+
+def _write_mutant(original: str, old: str, new: str) -> None:
+    """Write mutant and clear its stale .pyc (same-second, equal-length rewrite hits old cache)."""
+    MUTANT.write_text(original.replace(old, new, 1), encoding="utf-8")
+    _clear_pyc(MUTANT)
+
+
+def _restore(test_src: str) -> None:
+    """Restore test file, remove mutant, and clear matching .pyc again."""
+    TESTFILE.write_text(test_src, encoding="utf-8")
+    MUTANT.unlink(missing_ok=True)
+    _clear_pyc(MUTANT)
+
+
 def _suite() -> int:
     proc = subprocess.run(
         [str(PYTEST), str(TESTFILE.relative_to(REPO)), "-q", "-p", "no:cacheprovider"],
@@ -92,14 +114,13 @@ def _run_switch(original: str, mutations: list[tuple[str, str, str]]) -> int:
             print(f"{name:38s} SKIP（原文未匹配，检查器可能已改动）")
             failed += 1
             continue
-        MUTANT.write_text(original.replace(old, new, 1), encoding="utf-8")
+        _write_mutant(original, old, new)
         test_src = TESTFILE.read_text(encoding="utf-8")
         TESTFILE.write_text(test_src.replace(CHECKER_LINE_COMMITTED, CHECKER_LINE_MUTANT), encoding="utf-8")
         try:
             got = _suite()
         finally:
-            TESTFILE.write_text(test_src, encoding="utf-8")
-            MUTANT.unlink(missing_ok=True)
+            _restore(test_src)
         if got != 0:
             print(f"{name:38s} KILLED")
             continue
@@ -137,6 +158,7 @@ def main() -> int:
     original = CHECKER.read_text(encoding="utf-8")
     survived = _run_switch(original, MUTATIONS)
     MUTANT.unlink(missing_ok=True)
+    _clear_pyc(MUTANT)
     print(f"\n合计 {len(MUTATIONS)} 个变异，{len(MUTATIONS) - survived} 已处置。")
     return 0 if survived == 0 else 1
 
