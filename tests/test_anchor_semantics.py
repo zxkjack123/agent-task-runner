@@ -84,8 +84,10 @@ def _check(tmp_path: Path, **kw) -> int:
         f"正文见 B:{cite_line}–{cite_line + 1}<!-- anchor: {anchor} -->\n",
         encoding="utf-8",
     )
+    # 散文锚点的位置/宽度漂移默认只告警；本文件的语义断言要求它仍阻断，
+    # 故显式以 --strict-prose 运行检查器。
     proc = subprocess.run(
-        [sys.executable, str(CHECKER), "--check", "--spec", str(spec)],
+        [sys.executable, str(CHECKER), "--check", "--spec", str(spec), "--strict-prose"],
         capture_output=True,
         text=True,
     )
