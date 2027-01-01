@@ -13,7 +13,7 @@ permissions:
 jobs:
   ci:
     name: ci
-    runs-on: [self-hosted, linux, x64, p5820]
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -103,7 +103,7 @@ jobs:
   # 与主作业 `ci` 分离：主作业保留完整质量链（coverage/ruff/mypy），本作业只做「装依赖 + 跑测试」以控制耗时。
   compat:
     name: compat (${{ matrix.os }} · py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && fromJSON('["self-hosted", "linux", "x64", "p5820"]') || matrix.os }}
+    runs-on: ${{ matrix.os }}
     # 三条 leg 均为硬门禁。Windows leg 的 10 个缺陷（msvcrt 文件锁 /
     # grandchild-holds-pipe 管道语义 / 路径分隔符 / signal.SIGKILL）已于
     # #T-3617 修复并转绿，故 advisory 豁免已移除。
