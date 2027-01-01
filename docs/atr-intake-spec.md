@@ -23,7 +23,7 @@
 - **硬门**：第 1 节的代码判定。未通过时拒绝、停放或延期，不等于 worker 已失败。
 - **卡作者约束**：第 2 节来自 B:249–306<!-- anchor: {"text": "目标仓库真实文件（in_scope 的唯一依据）:", "offset": 0, "width": 57} --> 的建卡提示。并非每条都有确定性解析器，不得声称已全量机检。
 - **提案**：接单登记与长期归档等尚未实现的协议显式标“未实现提案”。不得据此推断当前状态。
-- 数值自检：30 的单位为 Python 字符数，1500 的单位为 glob 命中数，300 的单位为秒。分别为 10¹、10³、10² 量级，不是字节/文件大小/分钟（B:5051<!-- anchor: {"text": "    if len(notes.strip()) < 30:", "offset": 0, "width": 0} -->。D:635–652<!-- anchor: {"id": "def:_wide_scope_patterns", "offset": 0, "width": 17} -->。B:293<!-- anchor: {"text": "- expected_output **不要写裸计数**（`\"1 passed\"`、`\"52 passed\"` 一律不合格）：任务本身增删测试时数量必然变化，等值判定会把\"干对了\"判成失败。写法三选一——① `\"\"`（只看退出码，最稳）；② `\">=N <label>\"`（如 `\">=52 passed\"`，输出里存在 `<M> <label>` 且 M >= N 即通过，**计数类验收推荐这个**）；③ `\"re:<正则>\"`（需精确钉数时用，如 `\"re:^0 failed$\"`）。另可写与数量无关的不变式字面串，如 `\"OK-4-ANCHORS\"`；**禁止写 `<number> passed` 之类未替换占位符，也不要依赖 pytest 的 `\"0 failed\"`**（pytest 全过只输出 `\"14 passed\"`，不输出 `\"0 failed\"`）。timeout_sec 给整数秒（默认 300）。", "offset": 0, "width": 0} -->）。
+- 数值自检：30 的单位为 Python 字符数，1500 的单位为 glob 命中数，300 的单位为秒。分别为 10¹、10³、10² 量级，不是字节/文件大小/分钟（B:5062<!-- anchor: {"text": "    if len(notes.strip()) < 30:", "offset": 0, "width": 0} -->。D:635–653<!-- anchor: {"id": "def:_wide_scope_patterns", "offset": 0, "width": 18} -->。B:293<!-- anchor: {"text": "- expected_output **不要写裸计数**（`\"1 passed\"`、`\"52 passed\"` 一律不合格）：任务本身增删测试时数量必然变化，等值判定会把\"干对了\"判成失败。写法三选一——① `\"\"`（只看退出码，最稳）；② `\">=N <label>\"`（如 `\">=52 passed\"`，输出里存在 `<M> <label>` 且 M >= N 即通过，**计数类验收推荐这个**）；③ `\"re:<正则>\"`（需精确钉数时用，如 `\"re:^0 failed$\"`）。另可写与数量无关的不变式字面串，如 `\"OK-4-ANCHORS\"`；**禁止写 `<number> passed` 之类未替换占位符，也不要依赖 pytest 的 `\"0 failed\"`**（pytest 全过只输出 `\"14 passed\"`，不输出 `\"0 failed\"`）。timeout_sec 给整数秒（默认 300）。", "offset": 0, "width": 0} -->）。
 
 ## 1 闸门表（规范核心）
 
@@ -33,8 +33,8 @@
 
 | 门 ID | 判据（可判定的一句话） | 权威实现（文件:行号） | 拒因文本前缀 | 真实反例卡号 | 一步修法 |
 |---|---|---|---|---|---|
-| G1 入队资格 | tags 含 auto-run/auto/autonomous；blocked/auto-agent 一律排除，email/wechat 仅在有显式 auto-run 时允许。assignee 为空或为张小康/gw/zxkjack123。notes.strip() 长度≥30。status 为 todo/doing，五项同时成立 | B:5018–5056<!-- anchor: {"id": "assign:_AUTO_EXCLUSION_TAGS", "offset": 0, "width": 38} -->、5116–5127<!-- anchor: {"text": "def _parse_tags(tags: Any) -> set[str]:", "offset": 0, "width": 11} --> | should_enqueue_task 返回 False，无统一拒因串 | 未核实资格拒绝的单卡 | 在 PM 校正资格。不可用删排除标签伪装需外发任务 |
-| G2 卡契约 | 卡是对象，task_id/goal 为非空字符串。in_scope 若非 null 必须是字符串列表，非空条目须路径形态、无换行且≤512字符 | B:472<!-- anchor: {"id": "assign:_MAX_IN_SCOPE_PATTERN_LENGTH", "offset": 0, "width": 0} -->、484–547<!-- anchor: {"text": "def _is_path_shaped(pattern: str) -> bool:", "offset": 0, "width": 63} -->、5079–5088<!-- anchor: {"text": "    problems = validate_task_card_contract(task_card)", "offset": 0, "width": 9} --> | enqueue_task: refusing T-… — task card contract violation | T-2115（B:5023<!-- anchor: {"text": "# to agent-task-runner) and three call sites enqueue on it, so it stays. `autonomous` is an", "offset": 0, "width": 0} -->） | 将行为句移到 constraints，保留真实路径/glob |
+| G1 入队资格 | tags 含 auto-run/auto/autonomous；blocked/auto-agent 一律排除，email/wechat 仅在有显式 auto-run 时允许。assignee 为空或为张小康/gw/zxkjack123。notes.strip() 长度≥30。status 为 todo/doing，五项同时成立 | B:5018–5066<!-- anchor: {"id": "assign:_AUTO_EXCLUSION_TAGS", "offset": 0, "width": 48} -->、5127<!-- anchor: {"text": "def _parse_tags(tags: Any) -> set[str]:", "offset": 0, "width": 0} --> | should_enqueue_task 返回 False，无统一拒因串 | 未核实资格拒绝的单卡 | 在 PM 校正资格。不可用删排除标签伪装需外发任务 |
+| G2 卡契约 | 卡是对象，task_id/goal 为非空字符串。in_scope 若非 null 必须是字符串列表，非空条目须路径形态、无换行且≤512字符 | B:472<!-- anchor: {"id": "assign:_MAX_IN_SCOPE_PATTERN_LENGTH", "offset": 0, "width": 0} -->、484–547<!-- anchor: {"text": "def _is_path_shaped(pattern: str) -> bool:", "offset": 0, "width": 63} -->、5090–5093<!-- anchor: {"text": "    problems = validate_task_card_contract(task_card)", "offset": 0, "width": 3} --> | enqueue_task: refusing T-… — task card contract violation | T-2115（B:5023<!-- anchor: {"text": "# to agent-task-runner) and three call sites enqueue on it, so it stays. `autonomous` is an", "offset": 0, "width": 0} -->） | 将行为句移到 constraints，保留真实路径/glob |
 | G3 workspace 声明（R1） | notes 含跨仓库/cross-repo 或项目外路径时，tasks.workspace 非空或 notes 有 workspace 指令 | D:72–118<!-- anchor: {"id": "def:_extract_repo_paths", "offset": 0, "width": 46} -->、488–525<!-- anchor: {"text": "def _task_workspace_column(conn: sqlite3.Connection, task_id: int) -> str:", "offset": 0, "width": 37} --> | preflight: 跨仓库任务缺少 workspace: 指令 | T-5347/T-5871，T-5485 为该修复试点背景（D:516–519<!-- anchor: {"text": "    # 判定口径对齐（2026-12-02，T-5485 试点实测）：`_resolve_project_dir` 把", "offset": 0, "width": 3} -->） | 填任务实际仓根的绝对路径到 tasks.workspace |
 | G4 卡生成失败（R3） | constraints 不含“卡生成失败”或“fallback 卡未从 notes 解析” | D:527–533<!-- anchor: {"text": "    # 规则 3（2026-11-26，T-5477 实测）：卡生成失败/回落卡不得派发。", "offset": 0, "width": 6} --> | preflight: 卡生成失败（fallback/无 AC） | T-5477（D:527–528<!-- anchor: {"text": "    # 规则 3（2026-11-26，T-5477 实测）：卡生成失败/回落卡不得派发。", "offset": 0, "width": 1} -->） | 根据真实任务重写 AC 并重新建卡，而非仅删告警 |
 | G5 scope 非空（R3） | 已加载卡的 in_scope 为真值，至少有一个实际改动目标 | D:529–535<!-- anchor: {"text": "    card = _load_queue_card(conn, task_id)", "offset": 0, "width": 6} --> | preflight: in_scope 为空 | T-5477 为 R3 背景，未证实单独触发空 scope | 列明产出与实现/测试文件 |
@@ -44,7 +44,7 @@
 | G9 workspace 可解析 | 按 tasks.workspace→notes 指令→项目 git location 找到目录且有 .git，否则不派 | D:1042–1095<!-- anchor: {"text": "    p = Path(os.path.expanduser(raw))", "offset": 0, "width": 53} -->、800–806<!-- anchor: {"text": "        # Resolve project directory", "offset": 0, "width": 6} --> | PRECONDITION-FAILED（具体正文见 B:4003–4041<!-- anchor: {"text": "    work: dict[str, Any],", "offset": 3, "width": 38} -->） | 未核实独立单卡。跨仓误落点背景 D:505–508<!-- anchor: {"text": "    1. 任务 notes 有跨仓库信号（\"跨仓库\"字样）**或**提及了项目 git 位置", "offset": 0, "width": 3} --> | 修正仓根及项目归属，不能回落当前 cwd |
 | G10 workspace 互斥 | 规范化 workspace 与其他 running 行不相同。未知 running workspace 保守视为占用 | D:1102–1164<!-- anchor: {"text": "            return path_str", "offset": 0, "width": 62} -->、811–824<!-- anchor: {"text": "        # PM #3154: non-git projects retain workspace mutex. Git worktrees may run concurrently.", "offset": 0, "width": 13} --> | blocked_workspace= | T-5871 被 T-5356/后续 T-5347 挡住（V:559<!-- anchor: {"text": "**量化（拿队列里实际用过的卡逐条查磁盘）**：4479 的 in_scope **3/7 是幻觉路径**；5347 有 1 条是待新建测试（合法）；5356 的 **0/5 不存在**，它的失败是 worker 侧副作用。另：我先判「5871 4/4 不存在」是**我的脚本没展开 `~`，已撤回**。", "offset": 3, "width": 0} -->、673<!-- anchor: {"text": "**T-5871** 因 workspace 互斥排在 5347 之后，23:03 开始运行，结果待观察。", "offset": 0, "width": 0} -->） | 等占用结束，保持 queued。不另开第二派发器 |
 | G11 并发上限 | run_count(conn)<ATR_MAX_CONCURRENT 才选下一卡，环境变量默认值为1 | B:132<!-- anchor: {"id": "assign:_MAX_CONCURRENT", "offset": 0, "width": 0} -->。D:794–798<!-- anchor: {"text": "    while run_count(conn) < _MAX_CONCURRENT:", "offset": 0, "width": 4} --> | 无拒因，当前 tick 不选卡 | 未核实超限单卡。T-5356 的外部并发误归因不是此门失效 | 等槽位。不得把提高上限当作同仓并行许可 |
-| G12 task_id 单飞 | 同 task_id 已有 queued/running/blocked_deps 行则不再入队 | B:5090–5112<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 22} --> | enqueue_task: T-… 已有活跃队列行 | #5511 实现背景，未核实重复运行卡号 | 复用/排查已有队列行，不通过新 UUID 重投 |
+| G12 task_id 单飞 | 同 task_id 已有 queued/running/blocked_deps 行则不再入队 | B:5101–5123<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 22} --> | enqueue_task: T-… 已有活跃队列行 | #5511 实现背景，未核实重复运行卡号 | 复用/排查已有队列行，不通过新 UUID 重投 |
 | G13 验收计数可观测性 | `expected_output` 形如 `>=N <计数词>` 时，仓库 addopts 与命令行的**净 verbosity 不得 ≤ -2**（`-qq` 抑制汇总行，计数下界恒不满足）。配置按 pytest 自身语义取首个被识别的文件、命中即停（`pytest.ini` 即使零字节也独占配置），并须认 `-o/--override-ini addopts=` 覆盖。verbosity 按 pytest 逐字符语义累加短选项（`-qq -sv` 为 -1、`-rqq` 因 `-r` 取值不计）；遇到**未登记**选项即止、不猜——长��两套拼写同一标准：短选项按核心注册表 `VWchklmopqrsvx` 逐字走，长选项按 **精确名**查表（不做前缀匹配，`--override-iniX` 这类近似拼写只弃判、绝不进取值分支）；`--quiet`/`--verbose` 是计数不是开关，`--tb`/`--deselect`/`--ignore` 等 43 个长选项要吞值。**取不到合法值同样弃判**：选项缺值、或值位上是选项形 token（argparse 对 `-qq -o`、`--junitxml -v`、`-k -x` 一律报 expected one argument），长���两种拼写同一规则。插件自定义长选项不在表内，按未登记弃判，**不保证覆盖**——这是有意的保守边界，不要求任务卡禁用插件参数。**判不准就不判定**：带管道/重定向/子 shell/变量展开等无法建模的 shell 元字符（`bash -c` 中仅以 `&&`/`;` 串接的段仍按段内 argv 判定）、显式配置的任何拼法（`-c <f>` / `-c<f>` / `-sc<f>` / `--config-file[=]<f>`，仓库配置与实际无关；配置、覆盖与 verbosity 三项共走**同一次** argv 扫描，避免一个 token 只被其中一项看见）、配置不可读、不可解码或表存在但类型非法（pytest 自身会崩）、`--verbosity=N`（绝对值且后写者胜，无法用计数表达）、`PYTEST_*` 环境赋值、pytest 只被提及而非被调用、`--` 之后的参数，一律放行 | D:629<!-- anchor: {"text": "        unobservable = _count_bound_unobservable(card, repo_root)", "offset": 0, "width": 0} -->、1840–1892<!-- anchor: {"id": "def:_count_bound_unobservable", "offset": 0, "width": 52} -->、1548–1607<!-- anchor: {"id": "def:_read_pytest_addopts", "offset": 0, "width": 59} -->、1794–1803<!-- anchor: {"id": "def:_pytest_verbosity", "offset": 0, "width": 9} --> | preflight: 验收期望 … 在当前配置下不可观测 | T-6445 | 命令里去掉 `-q`，或加 `-o addopts=` 清空仓库 addopts，或把 expected_output 改成能直接观测到的证据形态（`re:` 正则或字面量） |
 
 ### G1 的静默跳过陷阱：`auto_task` 不是授权信号
@@ -70,7 +70,7 @@ worker 报 `PRECONDITION-FAILED` 或 dispatcher 找不到 workspace 时，PM 将
 | 权威实现 | P:`5976–6012`（`pm_task_update` handler） | D:1337<!-- anchor: {"text": "def _scan_and_enqueue_auto_tasks(conn: sqlite3.Connection) -> int:", "offset": 0, "width": 0} -->（`_scan_and_enqueue_auto_tasks`，每 tick） |
 | 覆盖场景 | 「旧卡后加 `auto` 标签」 | 有执行信号却未入队的卡，包括只加 `auto-run` 的卡 |
 | 时机 | **同步**，不写库完成就排队，不等定时器 | 每 5 分钟（`auto-dispatcher.timer`） |
-| 去重 | `enqueue_task` 的 task_id 单飞（B:5090–5112<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 22} -->） | 同一把锁 + SQL 排除活跃行 |
+| 去重 | `enqueue_task` 的 task_id 单飞（B:5101–5112<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 11} -->） | 同一把锁 + SQL 排除活跃行 |
 
 **写路径的触发条件只有一个**（P:`5976–5995`）：
 
@@ -96,8 +96,8 @@ if "tags" in updates:
 
 ### 每道门治的是什么病
 
-- **G1**：隔离无授权信号、渠道同步、他人承担与信息不足任务。尚无已核实的具体拒绝卡，不能借 T-5503 充数（B:5034–5056<!-- anchor: {"id": "def:should_enqueue_task", "offset": 0, "width": 22} -->）。
-- **G2**：T-2115 曾因契约错误走 ConfigError→孤儿→重试→failed。现在入队即 fail-closed（B:5066–5088<!-- anchor: {"text": "    Fail-closed task-card contract gate (PM #4438). ``enqueue_task`` is the", "offset": 0, "width": 22} -->）。
+- **G1**：隔离无授权信号、渠道同步、他人承担与信息不足任务。尚无已核实的具体拒绝卡，不能借 T-5503 充数（B:5045–5066<!-- anchor: {"text": "def should_enqueue_task(task: dict[str, Any]) -> bool:", "offset": 0, "width": 21} -->）。
+- **G2**：T-2115 曾因契约错误走 ConfigError→孤儿→重试→failed。现在入队即 fail-closed（B:5077–5099<!-- anchor: {"text": "    Fail-closed task-card contract gate (PM #4438). ``enqueue_task`` is the", "offset": 0, "width": 22} -->）。
 - **G3**：T-5347/T-5871 的结构化 workspace 已填却被旧门误拒。现认该列，不能照旧只补 notes（D:516–523<!-- anchor: {"text": "    # 判定口径对齐（2026-12-02，T-5485 试点实测）：`_resolve_project_dir` 把", "offset": 0, "width": 7} -->）。
 - **G4**：T-5477 fallback 卡带人工补 AC 告警仍跑三轮、零产出。挡在 worker 前（D:527–533<!-- anchor: {"text": "    # 规则 3（2026-11-26，T-5477 实测）：卡生成失败/回落卡不得派发。", "offset": 0, "width": 6} -->）。
 - **G5**：防止无范围可判的空卡派发。T-5477 只能用作同族背景，不能断言其空 scope（D:527–535<!-- anchor: {"text": "    # 规则 3（2026-11-26，T-5477 实测）：卡生成失败/回落卡不得派发。", "offset": 0, "width": 8} -->）。
@@ -107,7 +107,7 @@ if "tags" in updates:
 - **G9**：挡住无任务仓根时把工作丢进共享 cwd 的误归因。独立卡号缺证据（D:1053–1055<!-- anchor: {"text": "         exists and is a git repo. Warning logged when path is invalid.", "offset": 0, "width": 2} -->）。
 - **G10**：T-5871 在 T-5347 后运行是正常串行，不是自动系统卡死（V:673<!-- anchor: {"text": "**T-5871** 因 workspace 互斥排在 5347 之后，23:03 开始运行，结果待观察。", "offset": 0, "width": 0} -->）。
 - **G11**：限制 ATR 槽位，不隔离其他 agent。T-5356 被外部提交污染的病仍需归因机制处理（V:619–637<!-- anchor: {"text": "**T-5356 还暴露了一个全新的、比前几个都阴的缺陷**：它的越界清单里 6 条是", "offset": 0, "width": 18} -->）。
-- **G12**：随机 task_uuid 不能当幂等键。同卡单飞按 task_id 判定（B:5090–5101<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 11} -->）。
+- **G12**：随机 task_uuid 不能当幂等键。同卡单飞按 task_id 判定（B:5101–5112<!-- anchor: {"text": "    # PM #5511: task_id 级单飞。task_uuid 每次随机，所以不能用它当幂等键。", "offset": 0, "width": 11} -->）。
 
 ### 判定顺序与边界
 
@@ -127,7 +127,7 @@ PM 元数据（tags/status/assignee/notes/workspace/dependencies）与 task_card
 
 - 合格：`task_id: T-5347`。goal 为“在 dsh-pack 落地技能两层投影并补对应测试”，目标与产出唯一。
 - 错误：goal 为空，或只写“处理 Issue”。前者违反 G2。后者虽可能过 G2，但无法推出 AC（B:528–533<!-- anchor: {"text": "    if not isinstance(task_id, str) or not task_id.strip():", "offset": 1, "width": 5} -->、299<!-- anchor: {"text": "  \"goal\": \"<一句话，AI应该完成什么具体产出>\",", "offset": 0, "width": 0} -->。V:724<!-- anchor: {"text": "不过 `todo` 且提到真实代码文件的只剩 7 张，其中 2 张是我自己的修复登记卡、3 张是 2025-08 的 Issue 镜像（目标只写「处理 Issue」，不可执行）——**可用的干净候选实际很薄**，这是扩样的真实约束。", "offset": 0, "width": 0} -->）。
-- task_id 由 PM 任务编号形成，不自编另一个已有编号。随机后缀属于队列 task_uuid（B:298<!-- anchor: {"text": "  \"task_id\": \"T-{task_id}\",", "offset": 0, "width": 0} -->、5051<!-- anchor: {"text": "    if len(notes.strip()) < 30:", "offset": 0, "width": 0} -->）。
+- task_id 由 PM 任务编号形成，不自编另一个已有编号。随机后缀属于队列 task_uuid（B:298<!-- anchor: {"text": "  \"task_id\": \"T-{task_id}\",", "offset": 0, "width": 0} -->、5062<!-- anchor: {"text": "    if len(notes.strip()) < 30:", "offset": 0, "width": 0} -->）。
 
 ### in_scope
 
@@ -413,7 +413,7 @@ PM 管业务状态，ATR 管执行循环与质量证据，DSH 不复制 ATR 调�
 ### 接单前与开始
 
 1. DSH/登记者查 PM 卡、同 task_id 活跃行、workspace 占用及依赖。通过前述清单后交给既有 ATR 入口。
-2. 入队产生 task_uuid 与 loop_dir，队列初始 queued。UUID 不是任务身份，也不是完成凭证（B:5100–5112<!-- anchor: {"text": "    task_uuid = f\"T-{task_id}-{uuid.uuid4().hex[:8]}\"", "offset": 0, "width": 12} -->）。
+2. 入队产生 task_uuid 与 loop_dir，队列初始 queued。UUID 不是任务身份，也不是完成凭证（B:5111–5123<!-- anchor: {"text": "    task_uuid = f\"T-{task_id}-{uuid.uuid4().hex[:8]}\"", "offset": 0, "width": 12} -->）。
 3. dispatch_atr 写卡和 workspace_path、初始化运行文件后启动进程。派发器记录 worker_pid/workspace（B:2447–2556<!-- anchor: {"id": "def:_mark_atr_started", "offset": 0, "width": 109} -->。D:871–877<!-- anchor: {"text": "            proc = dispatch_atr(entry, worktree[\"path\"] if worktree else project_dir)", "offset": 0, "width": 6} -->）。
 4. **当前缺口**：该开始路径没有把 PM tasks.status 自动改 doing，也没有 ATR-START notes 块。queue running 不能代称 PM doing。
 5. **未实现提案**：开始时由唯一 bridge 写幂等 ATR-START，包含 task_id、task_uuid、workspace、loop_dir、开始时间、PID。仅在任务仍可接单时更新 doing。
@@ -434,7 +434,7 @@ PM 管业务状态，ATR 管执行循环与质量证据，DSH 不复制 ATR 调�
 
 ### 报告、notes 与重试
 
-- loop_dir 根由 PM_LOOP_RUNS_DIR 决定，默认 PM 仓 data/loop_runs。每轮队列保留自身绝对路径（B:42<!-- anchor: {"id": "assign:_LOOP_RUNS_DIR", "offset": 0, "width": 0} -->、5051–5052<!-- anchor: {"text": "    if len(notes.strip()) < 30:", "offset": 0, "width": 1} -->）。
+- loop_dir 根由 PM_LOOP_RUNS_DIR 决定，默认 PM 仓 data/loop_runs。每轮队列保留自身绝对路径（B:42<!-- anchor: {"id": "assign:_LOOP_RUNS_DIR", "offset": 0, "width": 0} -->、5062–5063<!-- anchor: {"text": "    if len(notes.strip()) < 30:", "offset": 0, "width": 1} -->）。
 - 交接最小证据：PM ID、task_uuid、队列状态、workspace、loop_dir、提交、实际验收命令/退出码、reviewer 结果。缺项明确报缺。
 - 队列结果 JSON 与磁盘报告相互核对。PM notes 是摘要，不替代原始报告和真实 git 变更。
 - notes 块边界为 `<!-- ATR-{key}-BEGIN -->` 与 `<!-- ATR-{key}-END -->`，key 包括 DONE、FAILED、PARTIAL_SUCCESS，前置失败另用 PRECONDITION_FAILED（B:4551–4570<!-- anchor: {"text": "# ── helpers ──────────────────────────────────────────────────────────────────", "offset": 0, "width": 19} -->、3951<!-- anchor: {"text": "        _send_feishu_notification(conn, task_id, body)", "offset": 0, "width": 0} -->、4029<!-- anchor: {"text": "    _upsert_notes_section(conn, task_id, \"PRECONDITION_FAILED\", body)", "offset": -2, "width": 0} -->）。
@@ -459,7 +459,7 @@ PM 管业务状态，ATR 管执行循环与质量证据，DSH 不复制 ATR 调�
 已记入撰写规范（2026-12-12） | 负向 AC 写成 `grep -c … && grep -c …`，通过时必然非零退出 | T-5132 实证：4 条 AC 全做到并提交 `f7e2c7ab`，验收命令因第二个 `grep -c` 命中 0（退出 1）整体 `exit=2` 被判失败。正解见 §verification「两个必然失败的 verification 写法」① |
 已记入撰写规范（2026-12-12） | 卡的 `workspace_path` 与产出物该落的仓不一致 | T-5377 实证：instruction 类产物被写到 `~/opt/copilot-agents`（应为 `~/opt/dsh-content`），worker 未提交，产物靠上游搬运才没丢。判据见同节 ② |
 | 已修复，主调用路径 | 建卡器缺仓库视野导致路径臆造 | V:573–596<!-- anchor: {"text": "2. **新证据（正/负）**：**正**——`_repo_file_listing` 已实现并实测生效：T-4479 的 in_scope 由「3/7 幻觉路径（`src/agent_task_runner/loop_kit/*`）」变为 **0 条不存在**，T-5347/T-5356 的 `AC 越界` 与 `validate.py` 幻觉命令同时消失；7 条新测试通过、语义变异 **4/4 KILLED**、定向回归 773 passed。**负**：中途发现我的端到端测试曾**假通过**（notes 里本就含目标路径），已改成 notes 不含路径并重新用变异杀死；全量 11 failed 需确认全是既有。", "offset": 0, "width": 23} --> 的 bad9ae7。dispatcher 传 repo_root，卡作者仍先查路径 |
-| 未修复，另一入口 | PM 写工具调用 build_task_card 不传 repo_root | W:2766<!-- anchor: {"text": "                    \"assignee\": row[1] or \"\",", "offset": 0, "width": 0} -->。不能把主路径修复外推为所有入口已修 |
+| 未修复，另一入口 | PM 写工具调用 build_task_card 不传 repo_root | W:2775<!-- anchor: {"text": "                    \"assignee\": row[1] or \"\",", "offset": 0, "width": 0} -->。不能把主路径修复外推为所有入口已修 |
 | 已修复，范围有限 | 外部任务显式标记的提交误算本卡越界 | V:630–637<!-- anchor: {"text": "### 2026-12-02 21:15 缺陷 3（并发误归因）已修（commit `1938611`，PM T-6170）", "offset": 0, "width": 7} --> 的1938611。仅覆盖明确标其他任务的提交 |
 | 未修复/未覆盖 | 无任务标记的外部提交、通用附带改动 | V:637–646<!-- anchor: {"text": "**关键设计（防 fail-open）**：刻意**不用**「不含本任务号即他人」——worker 忘写 `#T-<id>` 时，它自己的越界文件会被当成本他人产出而放行。无任务号的提交一律留在判定内；card 无 `task_id` 或拿不到提交信息时退回原全量 diff。", "offset": 0, "width": 9} -->。锁文件例外不等于通用 scope 豁免 |
 | 已修复，证据为试点 | workspace 列与旧 notes 门口径不一致 | D:516–523<!-- anchor: {"text": "    # 判定口径对齐（2026-12-02，T-5485 试点实测）：`_resolve_project_dir` 把", "offset": 0, "width": 7} -->。V:696<!-- anchor: {"text": "**结论**：`bad9ae7`（仓库视野）+ workspace 列口径 + `1938611`（并发归因）三处修复**首次被真卡端到端验证通过**，且把裁决准确率从 1/4 拉到 2/2。样本小（n=2），方向明确。", "offset": 0, "width": 0} -->。不意味着隔离外部 agent |
@@ -485,6 +485,4 @@ PM 管业务状态，ATR 管执行循环与质量证据，DSH 不复制 ATR 调�
 - 再对每段套用同一位移量，保留原始起止宽度。**不要**把区间收窄到“锚点所在的那几行”——锚点只用来验证位移是否可行，不用来重划语义边界。
 - 反例（同日）：首版把 G1 从 34 行收窄成 14 行、G12 从 23 行收窄成 11 行，`should_enqueue_task` 的判据执行体与 `IntegrityError` 兜底段被切在区间外。锚点仍在区间内、检查照样报“一致”，但区间已不能覆盖该门判据。这是窄化后的**假绿**，与默认子集绿灯同类。
 - 收口：`python3 scripts/check_intake_spec_drift.py --check` 返 0（默认核全量引用），并确认门引用条数未下降。改前把一条区间改回旧值、确认默认模式返 1 并点名该门，可验证检查本身仍有效。
-
-
 
